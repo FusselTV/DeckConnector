@@ -20,7 +20,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
-#define CLIENTS    8
+#define CLIENTS    DB_WEB_LISTENERS
 #define STATE_MAX  STATUS_JSON_MAX /* a bigger state would stop going out */
 #define POLL_MS    200
 #define SCREEN_MS  50 /* how soon a changed deck picture reaches the page */
@@ -108,6 +108,7 @@ typedef struct {
     httpd_handle_t server;
     int fd; /* -1: every listener of this server */
     db_web_listener_t id; /* 0: any listener on fd; else only this one, not a newer client that got its fd */
+    bool soft;            /* dropped when the listener's socket is full, instead of closing the socket */
     audience_t to;
     char json[];
 } job_t;
@@ -147,8 +148,8 @@ static void send_job(job_t *job)
             forget(i);
             continue;
         }
-        if (job->id && !writable(fd)) {
-            continue; /* a burst for one listener, such as Bluetooth notifications: dropped, the socket stays */
+        if (job->soft && !writable(fd)) {
+            continue;
         }
         send_to(job->server, fd, job->json);
     }
@@ -194,7 +195,7 @@ static struct outbox *outbox(httpd_handle_t server)
 }
 
 static bool post(struct outbox *o, int fd, db_web_listener_t id, const char *json, audience_t to, uint32_t caps,
-                 TickType_t wait)
+                 TickType_t wait, bool soft)
 {
     size_t len = strlen(json) + 1;
     job_t *job = o ? heap_caps_malloc(sizeof(*job) + len, caps) : NULL;
@@ -204,6 +205,7 @@ static bool post(struct outbox *o, int fd, db_web_listener_t id, const char *jso
     job->server = o->server;
     job->fd = fd;
     job->id = id;
+    job->soft = soft;
     job->to = to;
     memcpy(job->json, json, len);
     bool queued = xQueueSend(o->jobs, (const void *)&job, wait) == pdTRUE;
@@ -219,7 +221,7 @@ static bool queue_job(httpd_handle_t server, int fd, const char *json, audience_
     xSemaphoreTake(e.lock, portMAX_DELAY);
     struct outbox *o = outbox(server);
     xSemaphoreGive(e.lock);
-    return post(o, fd, 0, json, to, MALLOC_CAP_DEFAULT, 0);
+    return post(o, fd, 0, json, to, MALLOC_CAP_DEFAULT, 0, false);
 }
 
 bool db_web_send(db_web_listener_t to, const char *json, bool if_room)
@@ -236,7 +238,7 @@ bool db_web_send(db_web_listener_t to, const char *json, bool if_room)
         return false; /* half the queue stays for presses, state and replies */
     }
     /* a reply waits for room: the client would wait for it until its timeout */
-    return post(o, fd, to, json, TO_ALL, MALLOC_CAP_SPIRAM, if_room ? 0 : pdMS_TO_TICKS(1000));
+    return post(o, fd, to, json, TO_ALL, MALLOC_CAP_SPIRAM, if_room ? 0 : pdMS_TO_TICKS(1000), if_room);
 }
 
 void db_web_channel(const db_web_channel_t *c)

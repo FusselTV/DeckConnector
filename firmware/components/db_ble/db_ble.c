@@ -65,6 +65,7 @@ typedef enum { FREE, QUEUED, CONNECTING, SETUP, OPEN } phase_t;
 
 typedef struct {
     phase_t phase;
+    bool cancelled; /* given up while connecting: a link that comes up anyway is ended at once */
     db_web_listener_t owner; /* the Home Assistant that asked for it; only it gets its messages */
     ble_addr_t addr;
     uint64_t address; /* as ESPHome writes it: the 48 bits, most significant first */
@@ -74,7 +75,7 @@ typedef struct {
     gatt_t *gatt;
 } conn_t;
 
-typedef enum { R_SUB, R_UNSUB, R_SLOTS, R_DEVICE, R_SERVICES, R_READ, R_WRITE, R_NOTIFY, R_GONE } kind_t;
+typedef enum { R_SUB, R_UNSUB, R_SLOTS, R_DEVICE, R_SERVICES, R_READ, R_WRITE, R_NOTIFY } kind_t;
 
 typedef struct {
     kind_t kind;
@@ -108,6 +109,7 @@ static struct {
     conn_t conn[DB_BLE_CONNS];
     conn_t *connecting; /* NimBLE sets up one connection at a time, and does not scan meanwhile */
     QueueHandle_t requests;
+    db_web_listener_t gone[DB_WEB_LISTENERS];
     struct ble_npl_event wake;
     struct ble_npl_callout adv_timer;
     struct ble_npl_callout connect_timer;
@@ -206,14 +208,20 @@ static void begin(const char *m, uint64_t address)
     put("{\"t\":\"ble\",\"m\":\"%s\",\"address\":%llu", m, (unsigned long long)address);
 }
 
-static void send_to(db_web_listener_t to)
+static bool finish(void)
 {
     put("}");
     if (s.out_over) {
         ESP_LOGW(TAG, "a message did not fit %d bytes", MSG_MAX);
-        return;
     }
-    db_web_send(to, s.out, false);
+    return !s.out_over;
+}
+
+static void send_to(db_web_listener_t to)
+{
+    if (finish()) {
+        db_web_send(to, s.out, false);
+    }
 }
 
 static void gatt_reply(db_web_listener_t to, const char *m, uint64_t address, uint16_t handle)
@@ -639,7 +647,11 @@ static int on_conn(struct ble_gap_event *e, void *arg)
         }
         ble_npl_callout_stop(&s.connect_timer);
         s.connecting = NULL;
-        if (e->connect.status == 0) {
+        if (e->connect.status == 0 && c->cancelled) {
+            c->phase = SETUP;
+            c->handle = e->connect.conn_handle;
+            drop(c); /* its disconnect answers and frees the slot */
+        } else if (e->connect.status == 0) {
             c->phase = SETUP;
             c->handle = e->connect.conn_handle;
             if (ble_gattc_exchange_mtu(c->handle, on_mtu, NULL) != 0) {
@@ -671,7 +683,10 @@ static int on_conn(struct ble_gap_event *e, void *arg)
                 begin("BluetoothGATTNotifyDataResponse", c->address);
                 put(",\"handle\":%u", e->notify_rx.attr_handle);
                 put_data(data, n);
-                send_to(c->owner);
+                /* dropped under load, as ESPHome does: waiting would hold up the whole host task */
+                if (finish() && !db_web_send(c->owner, s.out, true)) {
+                    s.dropped++;
+                }
                 break;
             }
         }
@@ -847,6 +862,7 @@ static void device_request(const req_t *r, conn_t *c)
             conn_free(c);
             slots_changed();
         } else if (c->phase == CONNECTING) {
+            c->cancelled = true;
             ble_gap_conn_cancel(); /* the connect event answers */
         } else {
             drop(c);
@@ -892,6 +908,7 @@ static void forget(db_web_listener_t id)
         if (c->phase == QUEUED) {
             conn_free(c);
         } else if (c->phase == CONNECTING) {
+            c->cancelled = true;
             ble_gap_conn_cancel();
         } else {
             drop(c);
@@ -921,19 +938,16 @@ static void handle(const req_t *r)
             send_slots(li);
         }
         break;
-    case R_GONE:
-        forget(r->from);
-        break;
     case R_DEVICE:
         device_request(r, c);
         break;
     default:
-        if (!c || c->owner != r->from || c->phase < SETUP) {
+        if (!c || c->owner != r->from || c->phase < SETUP || (r->kind == R_SERVICES && c->phase != OPEN)) {
             gatt_fail(r->from, r->address, r->handle, -1); /* not connected */
         } else if (r->kind == R_SERVICES) {
             if (c->gatt) {
                 send_services(c);
-            } else if (c->phase == OPEN) {
+            } else {
                 discover(c);
             }
         } else if (r->kind == R_NOTIFY) {
@@ -961,6 +975,12 @@ void db_ble_net_changed(void)
 
 static void on_wake(struct ble_npl_event *ev)
 {
+    for (int i = 0; i < DB_WEB_LISTENERS; i++) {
+        db_web_listener_t id = __atomic_exchange_n(&s.gone[i], 0, __ATOMIC_ACQUIRE);
+        if (id) {
+            forget(id);
+        }
+    }
     req_t *r;
     while (xQueueReceive(s.requests, &r, 0) == pdTRUE) {
         handle(r);
@@ -1043,14 +1063,13 @@ static void on_message(db_web_listener_t from, const cJSON *msg)
     submit(r);
 }
 
-/* Under the web socket's lock: only queues. */
+/* Under the web socket's lock: only noted, per listener slot, so it is never lost to a full queue. */
 static void on_gone(db_web_listener_t who)
 {
-    req_t *r = s.requests ? heap_caps_calloc(1, sizeof(req_t), MALLOC_CAP_SPIRAM) : NULL;
-    if (r) {
-        r->kind = R_GONE;
-        r->from = who;
-        submit(r);
+    int slot = (int)(who >> 24) - 1;
+    if (s.requests && slot >= 0 && slot < DB_WEB_LISTENERS) {
+        __atomic_store_n(&s.gone[slot], who, __ATOMIC_RELEASE);
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s.wake);
     }
 }
 

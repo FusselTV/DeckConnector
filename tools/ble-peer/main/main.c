@@ -117,14 +117,6 @@ static int t_access(uint16_t c, uint16_t attr, struct ble_gatt_access_ctxt *ctxt
         }
         return 0;
     }
-    if (attr == h_flood && ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
-        uint8_t r[2] = {0};
-        uint16_t n = 0;
-        ble_hs_mbuf_to_flat(ctxt->om, r, sizeof r, &n);
-        flood_rate = r[0] | r[1] << 8;
-        say("flood %d", flood_rate);
-        return 0;
-    }
     return BLE_ATT_ERR_UNLIKELY;
 }
 
@@ -147,7 +139,7 @@ static const struct ble_gatt_svc_def services[] = {
              {.uuid = &t_big.u, .access_cb = t_access, .flags = BLE_GATT_CHR_F_READ, .val_handle = &h_big},
              {.uuid = &t_flood.u,
               .access_cb = t_access,
-              .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY,
+              .flags = BLE_GATT_CHR_F_NOTIFY,
               .val_handle = &h_flood},
              {0}}},
     {0}};

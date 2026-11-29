@@ -147,9 +147,6 @@ export interface Status {
     address?: string
     connections: number
     limit: number
-    adverts?: number
-    dropped?: number
-    connects_stuck?: number
   }
 }
 

@@ -129,8 +129,8 @@ class BluetoothProxy:
         ]
 
     @callback
-    def stop(self, remove: bool) -> None:
-        """The socket is gone, or with `remove` the proxy was turned off."""
+    def stop(self) -> None:
+        """The socket is gone, or the proxy was turned off."""
         if self._data:
             self._data.bluetooth_device.async_set_unavailable()
             for cb in list(self._data.disconnect_callbacks):
@@ -141,10 +141,6 @@ class BluetoothProxy:
             if not fut.done():
                 fut.set_exception(APIConnectionError(f"{self.log_name}: the connection to the board ended"))
         self._unload, self._data = [], None
-        if remove:
-            from homeassistant.components.bluetooth import async_remove_scanner
-
-            async_remove_scanner(self.hass, self.address)
 
     @callback
     def handle(self, msg: dict[str, Any]) -> None:
@@ -162,7 +158,7 @@ class BluetoothProxy:
         address = msg.get("address", 0)
         if m == CONNECTION and (state := self._states.get(address)):
             if not msg.get("connected"):
-                self.bluetooth_gatt_stop_notify_for_address(address)
+                self._notify = {k: v for k, v in self._notify.items() if k[0] != address}
             state(bool(msg.get("connected")), msg.get("mtu", 0), msg.get("error", 0))
         elif m == "BluetoothGATTNotifyDataResponse" and (on := self._notify.get((address, msg.get("handle", 0)))):
             on(msg["handle"], bytearray(base64.b64decode(msg.get("data", ""))))
@@ -366,7 +362,3 @@ class BluetoothProxy:
     def bluetooth_gatt_stop_notify(self, address: int, handle: int) -> None:
         self._notify.pop((address, handle), None)
         self._post("BluetoothGATTNotifyRequest", address=address, handle=handle, enable=False)
-
-    def bluetooth_gatt_stop_notify_for_address(self, address: int) -> None:
-        for key in [k for k in self._notify if k[0] == address]:
-            del self._notify[key]

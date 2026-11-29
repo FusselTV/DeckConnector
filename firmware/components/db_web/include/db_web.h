@@ -47,8 +47,10 @@ int db_web_config(const char *json, char *reply, size_t cap);
 /* Send one JSON message to every listener of /api/ws. */
 void db_web_broadcast(const char *json);
 
-/* One listener of /api/ws. A later client in the same slot is another listener. 0: none. */
+/* One listener of /api/ws: its slot (1 to DB_WEB_LISTENERS) in the top byte. A later client in the same slot is
+ * another listener. 0: none. */
 typedef uint32_t db_web_listener_t;
+#define DB_WEB_LISTENERS 8
 
 /* A component that talks over /api/ws with messages of its own "t" (the Bluetooth proxy). `message` gets each
  * of them from a listener with full rights, in the web server's task, and answers with db_web_send(); `gone`
@@ -62,6 +64,8 @@ typedef struct {
 } db_web_channel_t;
 void db_web_channel(const db_web_channel_t *c);
 
-/* Queue `json` for one listener, copied to PSRAM. It waits up to a second for room in the queue; `if_room` sends
- * only while half the queue is free and never waits, for data that comes again anyway. False: not sent. */
+/* Queue `json` for one listener, copied to PSRAM. It waits up to a second for room in the queue, and a listener
+ * whose socket is full is closed, so it starts over with the whole state. `if_room` is for data that may be lost
+ * (adverts, notifications): sent only while half the queue is free, never waiting, and dropped when the socket is
+ * full. False: not queued. */
 bool db_web_send(db_web_listener_t to, const char *json, bool if_room);

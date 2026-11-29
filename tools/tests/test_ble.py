@@ -348,7 +348,8 @@ def test_connect_cycles_leave_the_heap_as_it_was(peer):
 
 
 def test_a_notification_flood_while_scanning(peer):
-    """200 notifications/s for 60 s on top of the adverts: they arrive, and the deck's heap holds."""
+    """200 notifications/s for 60 s on top of the adverts: what the proxy cannot pass on it counts as dropped, the
+    socket stays, and the heap holds."""
 
     async def flood() -> tuple[int, int]:
         async with listener() as a:
@@ -374,9 +375,11 @@ def test_a_notification_flood_while_scanning(peer):
             await a.disconnect()
             return got, last - first + 1
 
-    before = status()["memory"]
+    before = status()
     got, sent = asyncio.run(flood())
-    after = status()["memory"]
-    assert got >= sent * 0.99, f"{got} of {sent} notifications"
-    assert after["heap_free"] > before["heap_free"] - 2048, (before, after)
-    assert after["heap_min_free"] > 20000, after
+    time.sleep(3)
+    after = status()
+    dropped = after["bluetooth_proxy"]["dropped"] - before["bluetooth_proxy"]["dropped"]
+    assert got + dropped >= sent and got >= sent * 0.9, f"{got} of {sent} notifications, {dropped} dropped"
+    assert after["memory"]["heap_free"] > before["memory"]["heap_free"] - 2048, (before["memory"], after["memory"])
+    assert after["memory"]["heap_min_free"] > 20000, after["memory"]

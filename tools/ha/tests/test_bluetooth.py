@@ -160,6 +160,6 @@ async def test_a_lost_socket_fails_what_waits(board):
     await connected(board)
     read = asyncio.create_task(board.proxy.bluetooth_gatt_read(PEER, 22))
     await board.asked("BluetoothGATTReadRequest")
-    board.proxy.stop(remove=False)
+    board.proxy.stop()
     with pytest.raises(APIConnectionError):
         await read

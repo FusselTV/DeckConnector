@@ -48,6 +48,7 @@ class DeckCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.ble: BluetoothProxy | None = None
         self._ble_address = ""  # of the last proxy, to remove its scanner when the proxy is turned off
         self._outbox: asyncio.Queue[str] | None = None
+        self._ble_warned = False
 
     @property
     def board_id(self) -> str:
@@ -110,11 +111,12 @@ class DeckCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         proxy = self.data.get("bluetooth_proxy") or {}
         on = proxy.get("state") == "on" and bool(proxy.get("address")) and self._outbox is not None
         if on and "bluetooth" not in self.hass.config.components:
-            _LOGGER.warning("%s: the Bluetooth proxy needs the Bluetooth integration", self.config_entry.title)
+            if not self._ble_warned:
+                _LOGGER.warning("%s: the Bluetooth proxy needs the Bluetooth integration", self.config_entry.title)
+                self._ble_warned = True
             on = False
-        if self.ble and not on:
-            self.ble.stop(remove=False)
-            self.ble = None
+        if not on:
+            self.stop_ble()
         if on and not self.ble:
             from .bluetooth import BluetoothProxy  # Home Assistant's Bluetooth stack loads only when used
 
@@ -132,13 +134,16 @@ class DeckCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @callback
     def stop_ble(self) -> None:
         if self.ble:
-            self.ble.stop(remove=False)
+            self.ble.stop()
             self.ble = None
 
     @staticmethod
     async def _write(ws: aiohttp.ClientWebSocketResponse, outbox: asyncio.Queue[str]) -> None:
-        while True:
-            await ws.send_str(await outbox.get())
+        try:
+            while True:
+                await ws.send_str(await outbox.get())
+        except aiohttp.ClientError, ConnectionResetError:
+            await ws.close()  # the reader sees it and the coordinator connects again
 
     @callback
     def _disconnected(self) -> None:
