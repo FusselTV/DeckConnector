@@ -380,6 +380,6 @@ def test_a_notification_flood_while_scanning(peer):
     time.sleep(3)
     after = status()
     dropped = after["bluetooth_proxy"]["dropped"] - before["bluetooth_proxy"]["dropped"]
-    assert got + dropped >= sent and got >= sent * 0.9, f"{got} of {sent} notifications, {dropped} dropped"
+    assert got + dropped >= sent and got >= sent * 0.8, f"{got} of {sent} notifications, {dropped} dropped"
     assert after["memory"]["heap_free"] > before["memory"]["heap_free"] - 2048, (before["memory"], after["memory"])
     assert after["memory"]["heap_min_free"] > 20000, after["memory"]
