@@ -35,6 +35,7 @@
  * our own queue, and httpd only gets a "drain" request that owns nothing; one lost is asked again after
  * DRAIN_RETRY_MS. */
 #define OUTBOX         8
+#define OUTBOX_KEEP    2 /* places a message for one listener leaves free for presses and events */
 #define DRAIN_RETRY_MS 1000
 
 static const char *TAG = "events";
@@ -67,33 +68,36 @@ static struct {
 
 /* A listener that stopped reading fills its socket, and the next send would block the sender for the send
  * timeout while it holds the lock the web server waits for. Such a listener is closed instead. */
-static bool writable(int fd)
+static bool writable(int fd, int wait_ms)
 {
     fd_set w;
     FD_ZERO(&w);
     FD_SET(fd, &w);
-    struct timeval now = {0};
-    return select(fd + 1, NULL, &w, NULL, &now) > 0;
+    struct timeval t = {.tv_sec = 0, .tv_usec = wait_ms * 1000};
+    return select(fd + 1, NULL, &w, NULL, &t) > 0;
 }
 
-static void send_to(httpd_handle_t server, int fd, const char *json)
+/* false: the listener is being closed */
+static bool send_to(httpd_handle_t server, int fd, const char *json, int wait_ms)
 {
-    if (!writable(fd)) {
+    if (!writable(fd, wait_ms)) {
         ESP_LOGW(TAG, "listener %d does not read, closing it", fd);
         httpd_sess_trigger_close(server, fd);
-        return;
+        return false;
     }
     httpd_ws_frame_t f = {.type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)json, .len = strlen(json)};
     if (httpd_ws_send_frame_async(server, fd, &f) != ESP_OK) { /* it reconnects and gets the whole state */
         ESP_LOGW(TAG, "send to listener %d failed, closing it", fd);
         httpd_sess_trigger_close(server, fd);
+        return false;
     }
+    return true;
 }
 
 static void send_locked(httpd_handle_t server, int fd, const char *json)
 {
     xSemaphoreTake(e.lock, portMAX_DELAY);
-    send_to(server, fd, json);
+    send_to(server, fd, json, 0);
     xSemaphoreGive(e.lock);
 }
 
@@ -131,6 +135,11 @@ static void forget(int i)
  * send, and a TLS session is never written while the server reads it. */
 static void send_job(job_t *job)
 {
+    struct {
+        int fd, slot;
+        db_web_listener_t id;
+    } to[CLIENTS];
+    int n = 0;
     xSemaphoreTake(e.lock, portMAX_DELAY);
     for (int i = 0; i < CLIENTS; i++) {
         int fd = e.fds[i];
@@ -148,12 +157,29 @@ static void send_job(job_t *job)
             forget(i);
             continue;
         }
-        if (job->soft && !writable(fd)) {
-            continue;
-        }
-        send_to(job->server, fd, job->json);
+        to[n].fd = fd;
+        to[n].slot = i;
+        to[n++].id = listener_id(i);
     }
     xSemaphoreGive(e.lock);
+    /* Sent without the lock: only this server's task writes to or closes its sockets, so none of them goes away
+     * meanwhile, and a slow listener must not hold up the poll task, the other server or the Bluetooth host. */
+    for (int k = 0; k < n; k++) {
+        if (job->soft && !writable(to[k].fd, 0)) {
+            continue;
+        }
+        /* Bluetooth traffic can fill a socket for a moment, so a listener gets a little time to take some before
+         * it counts as gone, and is dropped right away so it costs that once. Not more: meanwhile this server
+         * reads no socket, and a client flooding it fills the receive window in internal RAM (500 ms let one
+         * take 33 KB). */
+        if (!send_to(job->server, to[k].fd, job->json, job->id ? 50 : 20)) {
+            xSemaphoreTake(e.lock, portMAX_DELAY);
+            if (e.fds[to[k].slot] == to[k].fd && listener_id(to[k].slot) == to[k].id) {
+                forget(to[k].slot); /* the close comes later: no more waiting on it meanwhile */
+            }
+            xSemaphoreGive(e.lock);
+        }
+    }
     free(job);
 }
 
@@ -237,8 +263,28 @@ bool db_web_send(db_web_listener_t to, const char *json, bool if_room)
     if (!o || (if_room && uxQueueSpacesAvailable(o->jobs) < OUTBOX / 2)) {
         return false; /* half the queue stays for presses, state and replies */
     }
-    /* a reply waits for room: the client would wait for it until its timeout */
-    return post(o, fd, to, json, TO_ALL, MALLOC_CAP_SPIRAM, if_room ? 0 : pdMS_TO_TICKS(1000), if_room);
+    /* A reply waits a little for room, as the client would wait for it until its timeout, but leaves the last
+     * places to the deck's presses and events. */
+    for (TickType_t t0 = xTaskGetTickCount();
+         !if_room && uxQueueSpacesAvailable(o->jobs) <= OUTBOX_KEEP && xTaskGetTickCount() - t0 < pdMS_TO_TICKS(200);) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (!if_room && uxQueueSpacesAvailable(o->jobs) <= OUTBOX_KEEP) {
+        return false;
+    }
+    return post(o, fd, to, json, TO_ALL, MALLOC_CAP_SPIRAM, 0, if_room);
+}
+
+bool db_web_listener_alive(db_web_listener_t id)
+{
+    int i = (int)(id >> 24) - 1;
+    if (i < 0 || i >= CLIENTS || !e.lock) {
+        return false;
+    }
+    xSemaphoreTake(e.lock, portMAX_DELAY);
+    bool alive = e.fds[i] >= 0 && listener_id(i) == id;
+    xSemaphoreGive(e.lock);
+    return alive;
 }
 
 void db_web_channel(const db_web_channel_t *c)
@@ -532,7 +578,7 @@ static void clock_reply(httpd_handle_t server, int fd, double t1, int64_t t2)
     xSemaphoreTake(e.lock, portMAX_DELAY);
     snprintf(out, sizeof(out), "{\"t\":\"clock\",\"t1\":%.0f,\"t2\":%lld,\"t3\":%lld}", t1, (long long)t2,
              (long long)esp_timer_get_time());
-    send_to(server, fd, out);
+    send_to(server, fd, out, 0);
     xSemaphoreGive(e.lock);
 }
 
@@ -576,8 +622,11 @@ static void command(httpd_handle_t server, int fd, const char *text, int64_t arr
         }
         xSemaphoreGive(e.lock);
         if (from && auth_login_alive(login)) {
-            e.channel->message(from, root); /* it answers itself, without a result */
+            bool keep = e.channel->message(from, root); /* it answers itself, without a result */
             cJSON_Delete(root);
+            if (!keep) {
+                httpd_sess_trigger_close(server, fd);
+            }
             return;
         }
         code = 403;
@@ -678,7 +727,7 @@ esp_err_t events_open(httpd_req_t *req)
     auth_login_of(req, e.login[slot]);
     char *buf = heap_caps_malloc(STATE_MAX, MALLOC_CAP_SPIRAM);
     if (buf && e.state_json(buf, STATE_MAX)) {
-        send_to(req->handle, fd, buf); /* under the lock: the current state comes before any change */
+        send_to(req->handle, fd, buf, 0); /* under the lock: the current state comes before any change */
     }
     xSemaphoreGive(e.lock);
     free(buf);

@@ -829,7 +829,7 @@ export const de: Dict = {
   'mt.reset': 'Matter zurücksetzen',
   'bt.title': 'Bluetooth-Proxy',
   'bt.intro':
-    'Home Assistant erreicht Bluetooth-Geräte in der Nähe des Decks über den Connector. Es empfängt ihre Signale und verbindet sich mit bis zu 3 gleichzeitig.',
+    'Home Assistant erreicht Bluetooth-Geräte in der Nähe des Decks über den Connector. Es empfängt ihre Signale und verbindet sich mit bis zu 5 gleichzeitig.',
   'bt.on': 'An',
   'bt.running': 'Home Assistant kann ihn nutzen. {n} von {limit} Verbindungen belegt.',
   'bt.starting': 'Startet…',

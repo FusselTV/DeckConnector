@@ -15,19 +15,31 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any, cast
 
-from aioesphomeapi.api_pb2 import BluetoothGATTGetServicesResponse  # type: ignore[attr-defined]
+from aioesphomeapi.api_pb2 import (  # type: ignore[attr-defined]
+    BluetoothDeviceClearCacheResponse,
+    BluetoothDevicePairingResponse,
+    BluetoothDeviceUnpairingResponse,
+    BluetoothGATTGetServicesResponse,
+    BluetoothScannerStateResponse,
+)
 from aioesphomeapi.client import APIClient
 from aioesphomeapi.core import (
     APIConnectionError,
     BluetoothConnectionDroppedError,
+    BluetoothConnectionParamsAPIError,
     BluetoothGATTAPIError,
     TimeoutAPIError,
 )
 from aioesphomeapi.model import (
     APIVersion,
+    BluetoothDeviceClearCache,
+    BluetoothDevicePairing,
+    BluetoothDeviceUnpairing,
     BluetoothGATTError,
     BluetoothGATTServices,
     BluetoothProxyFeature,
+    BluetoothScannerMode,
+    BluetoothScannerStateResponse as ScannerState,
     DeviceInfo,
     ESPHomeBluetoothGATTServices,
 )
@@ -46,14 +58,18 @@ FEATURES = (
     BluetoothProxyFeature.PASSIVE_SCAN
     | BluetoothProxyFeature.ACTIVE_CONNECTIONS
     | BluetoothProxyFeature.REMOTE_CACHING
+    | BluetoothProxyFeature.PAIRING
+    | BluetoothProxyFeature.CACHE_CLEARING
     | BluetoothProxyFeature.RAW_ADVERTISEMENTS
+    | BluetoothProxyFeature.FEATURE_STATE_AND_MODE
+    | BluetoothProxyFeature.CONNECTION_PARAMS_SETTING
 )
 TIMEOUT = 30.0  # aioesphomeapi's DEFAULT_BLE_TIMEOUT
 DISCONNECT_TIMEOUT = 20.0
 DEVICE = "BluetoothDeviceRequest"
 CONNECTION = "BluetoothDeviceConnectionResponse"
 ERROR = "BluetoothGATTErrorResponse"
-CONNECT_WITH_CACHE, CONNECT_WITHOUT_CACHE, DISCONNECT = 4, 5, 1
+DISCONNECT, PAIR, UNPAIR, CONNECT_WITH_CACHE, CONNECT_WITHOUT_CACHE, CLEAR_CACHE = 1, 2, 3, 4, 5, 6
 
 
 @dataclass(slots=True)
@@ -99,6 +115,7 @@ class BluetoothProxy:
         self._notify: dict[tuple[int, int], Callable[[int, bytearray], None]] = {}
         self._adverts: Callable[[Advertisements], None] | None = None
         self._slots: Callable[[int, int, list[int]], None] | None = None
+        self._scanner: Callable[[ScannerState], None] | None = None
         self._data: ESPHomeClientData | None = None
         self._unload: list[CALLBACK_TYPE] = []
 
@@ -151,6 +168,10 @@ class BluetoothProxy:
                     Advertisements([Advertisement(a[0], a[1], a[2], base64.b64decode(a[3])) for a in msg["a"]])
                 )
             return
+        if m == "BluetoothScannerStateResponse":
+            if self._scanner:
+                self._scanner(ScannerState.from_pb(self._pb(msg, BluetoothScannerStateResponse())))
+            return
         if m == "BluetoothConnectionsFreeResponse":
             if self._slots:
                 self._slots(msg.get("free", 0), msg.get("limit", 0), msg.get("allocated", []))
@@ -166,19 +187,20 @@ class BluetoothProxy:
             if not fut.done() and match(msg):
                 fut.set_result(msg)
 
-    def _post(self, m: str, **fields: Any) -> None:
+    def _post(self, m: str, /, **fields: Any) -> None:
         self._send(json.dumps({"t": "ble", "m": m, **fields}))
 
-    async def _ask(self, match: Match, timeout: float, m: str, **fields: Any) -> dict[str, Any]:
+    async def _ask(self, match: Match, wait: float, m: str, /, **fields: Any) -> dict[str, Any]:
+        """Sends `m` and waits for the first message `match` takes. Positional, as a message may have a timeout."""
         waiter = (match, asyncio.get_running_loop().create_future())
         self._waiters.append(waiter)
         try:
             self._post(m, **fields)
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(wait):
                 answer: dict[str, Any] = await waiter[1]
                 return answer
         except TimeoutError as err:
-            raise TimeoutAPIError(f"{self.log_name}: no answer to {m} in {timeout} s") from err
+            raise TimeoutAPIError(f"{self.log_name}: no answer to {m} in {wait} s") from err
         finally:
             self._waiters.remove(waiter)
 
@@ -208,6 +230,18 @@ class BluetoothProxy:
             self._post("UnsubscribeBluetoothLEAdvertisementsRequest")
 
         return unsub
+
+    def subscribe_bluetooth_scanner_state(self, on: Callable[[ScannerState], None]) -> Callable[[], None]:
+        """The board sends its scanner state after each advert subscription and on every change."""
+        self._scanner = on
+
+        def unsub() -> None:
+            self._scanner = None
+
+        return unsub
+
+    def bluetooth_scanner_set_mode(self, mode: BluetoothScannerMode) -> None:
+        self._post("BluetoothScannerSetModeRequest", mode=int(mode))
 
     def subscribe_bluetooth_connections_free(self, on: Callable[[int, int, list[int]], None]) -> Callable[[], None]:
         self._slots = on
@@ -265,6 +299,62 @@ class BluetoothProxy:
             address=address,
             request_type=DISCONNECT,
         )
+
+    async def _device_answer(self, address: int, request_type: int, answer: str, timeout: float) -> dict[str, Any]:
+        def match(r: dict[str, Any]) -> bool:
+            return r.get("address") == address and (
+                r["m"] == answer or (r["m"] == CONNECTION and not r.get("connected"))
+            )
+
+        r = await self._ask(match, timeout, DEVICE, address=address, request_type=request_type)
+        if r["m"] == CONNECTION:
+            raise BluetoothConnectionDroppedError(f"{self.log_name}: {address:012X} disconnected while waiting")
+        return r
+
+    @staticmethod
+    def _pb(msg: dict[str, Any], pb: Any) -> Any:
+        return ParseDict({k: v for k, v in msg.items() if k not in ("t", "m")}, pb)
+
+    async def bluetooth_device_pair(self, address: int, timeout: float = TIMEOUT) -> BluetoothDevicePairing:
+        r = await self._device_answer(address, PAIR, "BluetoothDevicePairingResponse", timeout)
+        return BluetoothDevicePairing.from_pb(self._pb(r, BluetoothDevicePairingResponse()))
+
+    async def bluetooth_device_unpair(self, address: int, timeout: float = TIMEOUT) -> BluetoothDeviceUnpairing:
+        r = await self._device_answer(address, UNPAIR, "BluetoothDeviceUnpairingResponse", timeout)
+        return BluetoothDeviceUnpairing.from_pb(self._pb(r, BluetoothDeviceUnpairingResponse()))
+
+    async def bluetooth_device_clear_cache(self, address: int, timeout: float = TIMEOUT) -> BluetoothDeviceClearCache:
+        r = await self._device_answer(address, CLEAR_CACHE, "BluetoothDeviceClearCacheResponse", timeout)
+        return BluetoothDeviceClearCache.from_pb(self._pb(r, BluetoothDeviceClearCacheResponse()))
+
+    async def bluetooth_device_set_connection_params(
+        self,
+        address: int,
+        min_interval: int,
+        max_interval: int,
+        latency: int,
+        timeout: int,
+        api_timeout: float = TIMEOUT,
+    ) -> None:
+        def match(r: dict[str, Any]) -> bool:
+            return r.get("address") == address and (
+                r["m"] == "BluetoothSetConnectionParamsResponse" or (r["m"] == CONNECTION and not r.get("connected"))
+            )
+
+        r = await self._ask(
+            match,
+            api_timeout,
+            "BluetoothSetConnectionParamsRequest",
+            address=address,
+            min_interval=min_interval,
+            max_interval=max_interval,
+            latency=latency,
+            timeout=timeout,
+        )
+        if r["m"] == CONNECTION:
+            raise BluetoothConnectionDroppedError(f"{self.log_name}: {address:012X} disconnected while waiting")
+        if r.get("error"):
+            raise BluetoothConnectionParamsAPIError(address, r["error"])
 
     def bluetooth_device_disconnect_no_wait(self, address: int) -> None:
         self._post(DEVICE, address=address, request_type=DISCONNECT)

@@ -19,6 +19,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "host/ble_hs.h"
+#include "host/ble_store.h"
 #include "mbedtls/base64.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -29,14 +30,17 @@
 #define ADV_MAX    2048 /* a full batch takes about 1.5 KB */
 #define NOTIFY_MAX 16   /* handles with notifications on, per connection */
 #define DATA_MAX   512  /* the longest attribute value ATT allows */
-#define MSG_MAX    8192 /* one service with its characteristics and descriptors */
+#define MSG_MAX    32768 /* one service with CHR_MAX characteristics, 128-bit UUIDs and descriptors */
 #define REQUESTS   16
+#define RATE       50 /* requests a second one listener may send; Home Assistant sends a few */
 #define CONNECT_MS 10000
 #define SVC_MAX    32
 #define CHR_MAX    128
 #define DSC_MAX    192
 
 static const char *TAG = "ble";
+
+void ble_store_config_init(void); /* NimBLE's NVS bond store; IDF has no header for it */
 
 typedef enum { ST_OFF, ST_STARTING, ST_ON, ST_NO_BT, ST_ERROR } state_t;
 static const char *const state_names[] = {"off", "starting", "on", "no_bt", "error"};
@@ -66,6 +70,8 @@ typedef enum { FREE, QUEUED, CONNECTING, SETUP, OPEN } phase_t;
 typedef struct {
     phase_t phase;
     bool cancelled; /* given up while connecting: a link that comes up anyway is ended at once */
+    bool pairing;   /* a pair request waits for the encryption change */
+    bool discovering, want_services; /* a services request that came during the discovery waits for its end */
     db_web_listener_t owner; /* the Home Assistant that asked for it; only it gets its messages */
     ble_addr_t addr;
     uint64_t address; /* as ESPHome writes it: the 48 bits, most significant first */
@@ -75,17 +81,18 @@ typedef struct {
     gatt_t *gatt;
 } conn_t;
 
-typedef enum { R_SUB, R_UNSUB, R_SLOTS, R_DEVICE, R_SERVICES, R_READ, R_WRITE, R_NOTIFY } kind_t;
+typedef enum { R_SUB, R_UNSUB, R_SLOTS, R_DEVICE, R_SERVICES, R_READ, R_WRITE, R_NOTIFY, R_MODE, R_PARAMS } kind_t;
 
 typedef struct {
     kind_t kind;
     db_web_listener_t from;
     uint64_t address;
-    int type;  /* BluetoothDeviceRequest: request_type */
+    int type;  /* BluetoothDeviceRequest: request_type; BluetoothScannerSetModeRequest: mode */
     int addr_type;
     bool flag; /* write: with response; notify: on */
     bool descriptor;
     uint16_t handle, len;
+    uint16_t params[4]; /* connection parameters: min and max interval, latency, supervision timeout */
     uint8_t data[];
 } req_t;
 
@@ -115,6 +122,7 @@ static struct {
     struct ble_npl_callout connect_timer;
     struct ble_npl_event net;
     bool scan_lan; /* the running scan's duty cycle is the one for LAN */
+    bool passive;  /* Home Assistant asked for passive scanning; active by default, as ESPHome configures it */
     int64_t connect_us;
     int connect_idle; /* seconds NimBLE no longer initiated without an event */
     char *adv;
@@ -177,9 +185,10 @@ static void put_data(const uint8_t *p, size_t len)
     put(",\"data\":\"");
     if (!s.out_over && mbedtls_base64_encode((unsigned char *)s.out + s.out_len, MSG_MAX - s.out_len, &n, p,
                                              len) != 0) {
-        s.out_over = true;
+        s.out_over = true; /* n is then the length it needed */
+    } else {
+        s.out_len += n;
     }
-    s.out_len += n;
     put("\"");
 }
 
@@ -242,6 +251,23 @@ static void connection_to(db_web_listener_t to, uint64_t address, bool connected
 {
     begin("BluetoothDeviceConnectionResponse", address);
     put(",\"connected\":%s,\"mtu\":%u,\"error\":%d", connected ? "true" : "false", mtu, error);
+    send_to(to);
+}
+
+static void device_reply(db_web_listener_t to, const char *m, uint64_t address, const char *key, bool ok, int error)
+{
+    begin(m, address);
+    put(",\"%s\":%s,\"error\":%d", key, ok ? "true" : "false", error);
+    send_to(to);
+}
+
+/* ESPHome's scanner state: 2 running, mode 0 passive or 1 active, configured active. */
+static void scanner_state(db_web_listener_t to)
+{
+    s.out_len = 0;
+    s.out_over = false;
+    put("{\"t\":\"ble\",\"m\":\"BluetoothScannerStateResponse\",\"state\":2,\"mode\":%d,\"configured_mode\":1",
+        s.passive ? 0 : 1);
     send_to(to);
 }
 
@@ -359,10 +385,11 @@ static void adv_add(const struct ble_gap_disc_desc *d)
     }
     s.adv_len += (size_t)sprintf(s.adv + s.adv_len, "%s[%llu,%u,%d,\"", s.adv_n ? "," : "",
                                  (unsigned long long)to_address(&d->addr), d->addr.type, d->rssi);
-    size_t n = 0;
-    mbedtls_base64_encode((unsigned char *)s.adv + s.adv_len, ADV_MAX - 3 - s.adv_len, &n, d->data,
-                          d->length_data);
-    s.adv_len += n;
+    size_t n = 0; /* legacy reports, at most 31 bytes: 16 of them take about 1.2 KB of ADV_MAX */
+    if (mbedtls_base64_encode((unsigned char *)s.adv + s.adv_len, ADV_MAX - 3 - s.adv_len, &n, d->data,
+                              d->length_data) == 0) {
+        s.adv_len += n;
+    }
     s.adv_len += (size_t)sprintf(s.adv + s.adv_len, "\"]");
     if (++s.adv_n == ADV_BATCH) {
         adv_flush();
@@ -390,7 +417,7 @@ static void scan_update(void)
         /* The C6 has one radio. With the traffic on WLAN it scans 30 ms of every 320, as ESPHome does over Wi-Fi;
          * that caught 2 to 6 of a peer's 150 adverts in 15 s. With LAN carrying it, WLAN only stands by. */
         s.scan_lan = lan_carries();
-        struct ble_gap_disc_params p = {.itvl = s.scan_lan ? 0x30 : 0x200, .window = 0x30};
+        struct ble_gap_disc_params p = {.itvl = s.scan_lan ? 0x30 : 0x200, .window = 0x30, .passive = s.passive};
         int rc = ble_gap_disc(s.own_type, BLE_HS_FOREVER, &p, on_scan, NULL);
         if (rc) {
             ESP_LOGW(TAG, "scan: %d", rc);
@@ -400,6 +427,7 @@ static void scan_update(void)
     }
     if (!anyone) {
         adv_flush();
+        s.passive = false; /* the next Home Assistant starts with the configured mode */
     }
 }
 
@@ -413,12 +441,15 @@ static int on_scan(struct ble_gap_event *e, void *arg)
     return 0;
 }
 
+/* All services in one message, not one each: a burst of them filled the socket, and a wait for room holds up the web
+ * server. MSG_MAX fits the most discovery keeps. */
 static void send_services(conn_t *c)
 {
     gatt_t *g = c->gatt;
+    begin("BluetoothGATTGetServicesResponse", c->address);
+    put(",\"services\":[");
     for (int si = 0; si < g->nsvc; si++) {
-        begin("BluetoothGATTGetServicesResponse", c->address);
-        put(",\"services\":[{");
+        put("%s{", si ? "," : "");
         put_uuid(&g->svc[si].uuid);
         put(",\"handle\":%u,\"characteristics\":[", g->svc[si].start);
         const char *comma = "";
@@ -441,13 +472,21 @@ static void send_services(conn_t *c)
             put("]}");
             comma = ",";
         }
-        put("]}]");
-        send_to(c->owner);
+        put("]}");
+    }
+    put("]");
+    heap_caps_free(c->gatt); /* Home Assistant caches them (REMOTE_CACHING) */
+    c->gatt = NULL;
+    if (!finish()) { /* Home Assistant fails at once instead of waiting for its timeout */
+        gatt_fail(c->owner, c->address, 0, 0x85);
+        return;
+    }
+    if (!db_web_send(c->owner, s.out, false)) { /* a "done" alone would be cached as a device without services */
+        gatt_fail(c->owner, c->address, 0, 0x85);
+        return;
     }
     begin("BluetoothGATTGetServicesDoneResponse", c->address);
     send_to(c->owner);
-    heap_caps_free(c->gatt); /* Home Assistant caches them (REMOTE_CACHING) */
-    c->gatt = NULL;
 }
 
 static void open_conn(conn_t *c)
@@ -469,6 +508,7 @@ static void drop(conn_t *c)
 
 static void disc_done(conn_t *c, int rc)
 {
+    c->discovering = false;
     if (rc) {
         ESP_LOGW(TAG, "discovery: %d", rc);
         heap_caps_free(c->gatt);
@@ -480,9 +520,13 @@ static void disc_done(conn_t *c, int rc)
         }
     } else if (c->phase == SETUP) {
         open_conn(c);
+        if (c->want_services) {
+            send_services(c);
+        }
     } else {
         send_services(c);
     }
+    c->want_services = false;
 }
 
 static int on_dsc(uint16_t h, const struct ble_gatt_error *err, uint16_t chr_val, const struct ble_gatt_dsc *dsc,
@@ -599,6 +643,7 @@ static int on_svc(uint16_t h, const struct ble_gatt_error *err, const struct ble
 
 static void discover(conn_t *c)
 {
+    c->discovering = true;
     c->gatt = heap_caps_calloc(1, sizeof(gatt_t), MALLOC_CAP_SPIRAM);
     int rc = c->gatt ? ble_gattc_disc_all_svcs(c->handle, on_svc, NULL) : BLE_HS_ENOMEM;
     if (rc) {
@@ -619,7 +664,8 @@ static void setup(conn_t *c, uint16_t mtu)
 static int on_mtu(uint16_t h, const struct ble_gatt_error *err, uint16_t mtu, void *arg)
 {
     conn_t *c = by_handle(h);
-    if (c && c->phase == SETUP) {
+    /* ENOTCONN: the link is going, its disconnect follows; a new procedure now would outlive it */
+    if (c && c->phase == SETUP && err->status != BLE_HS_ENOTCONN) {
         setup(c, err->status == 0 ? mtu : BLE_ATT_MTU_DFLT);
     }
     return 0;
@@ -630,7 +676,9 @@ static void connect_next(void);
 static bool link_to(uint16_t handle, const ble_addr_t *addr)
 {
     struct ble_gap_conn_desc d;
-    return ble_gap_conn_find(handle, &d) == 0 && ble_addr_cmp(&d.peer_id_addr, addr) == 0;
+    /* a bonded device with a private address: Home Assistant names the address it heard */
+    return ble_gap_conn_find(handle, &d) == 0 &&
+           (ble_addr_cmp(&d.peer_ota_addr, addr) == 0 || ble_addr_cmp(&d.peer_id_addr, addr) == 0);
 }
 
 static int on_conn(struct ble_gap_event *e, void *arg)
@@ -691,6 +739,22 @@ static int on_conn(struct ble_gap_event *e, void *arg)
             }
         }
         break;
+    case BLE_GAP_EVENT_ENC_CHANGE:
+        c = by_handle(e->enc_change.conn_handle);
+        if (c && c->pairing) {
+            c->pairing = false;
+            int st = e->enc_change.status;
+            device_reply(c->owner, "BluetoothDevicePairingResponse", c->address, "paired", st == 0,
+                         st > 0xff ? st & 0xff : st); /* the SMP or HCI reason */
+        }
+        break;
+    case BLE_GAP_EVENT_REPEAT_PAIRING: { /* the peer lost our bond: forget it and pair again */
+        struct ble_gap_conn_desc d;
+        if (ble_gap_conn_find(e->repeat_pairing.conn_handle, &d) == 0) {
+            ble_store_util_delete_peer(&d.peer_id_addr);
+        }
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
     case BLE_GAP_EVENT_MTU:
         c = by_handle(e->mtu.conn_handle);
         if (c) {
@@ -769,14 +833,19 @@ static int on_read(uint16_t h, const struct ble_gatt_error *err, struct ble_gatt
 {
     op_t *op = arg;
     conn_t *c = by_handle(h);
+    bool full = false;
     if (err->status == 0 && attr) {
         uint16_t n = OS_MBUF_PKTLEN(attr->om);
         n = n < DATA_MAX - op->len ? n : DATA_MAX - op->len;
         os_mbuf_copydata(attr->om, 0, n, op->buf + op->len);
         op->len += n;
-        return 0;
+        /* ATT values end at 512 bytes; a peer that answers every blob read in full would read on forever */
+        full = op->len == DATA_MAX;
+        if (!full) {
+            return 0;
+        }
     }
-    if (c && err->status == BLE_HS_EDONE) {
+    if (c && (err->status == BLE_HS_EDONE || full)) {
         begin("BluetoothGATTReadResponse", c->address);
         put(",\"handle\":%u", op->handle);
         put_data(op->buf, op->len);
@@ -785,7 +854,7 @@ static int on_read(uint16_t h, const struct ble_gatt_error *err, struct ble_gatt
         gatt_fail(c->owner, c->address, op->handle, gatt_error(err->status));
     }
     heap_caps_free(op);
-    return 0;
+    return full ? BLE_HS_EDONE : 0; /* non-zero ends the procedure */
 }
 
 static int on_write(uint16_t h, const struct ble_gatt_error *err, struct ble_gatt_attr *attr, void *arg)
@@ -853,7 +922,41 @@ static void notify_op(const req_t *r, conn_t *c)
 
 static void device_request(const req_t *r, conn_t *c)
 {
-    enum { DISCONNECT = 1, CONNECT_WITH_CACHE = 4, CONNECT_WITHOUT_CACHE = 5 };
+    enum { DISCONNECT = 1, PAIR, UNPAIR, CONNECT_WITH_CACHE, CONNECT_WITHOUT_CACHE, CLEAR_CACHE };
+    bool open = c && c->owner == r->from && c->phase == OPEN;
+    if (r->type == PAIR) {
+        int rc = open ? ble_gap_security_initiate(c->handle) : BLE_HS_ENOTCONN;
+        if (rc == 0) {
+            c->pairing = true; /* the encryption change answers */
+        } else {
+            device_reply(r->from, "BluetoothDevicePairingResponse", r->address, "paired", rc == BLE_HS_EALREADY,
+                         rc == BLE_HS_EALREADY ? 0 : gatt_error(rc));
+        }
+        return;
+    }
+    if (r->type == UNPAIR) { /* the bond goes, a link stays: Home Assistant ends it itself */
+        if (c && c->owner != r->from) {
+            device_reply(r->from, "BluetoothDeviceUnpairingResponse", r->address, "success", false, -1);
+            return;
+        }
+        bool ok = true;
+        for (int type = BLE_ADDR_PUBLIC; type <= BLE_ADDR_RANDOM; type++) {
+            ble_addr_t a = to_addr(r->address, type);
+            int rc = ble_store_util_delete_peer(&a);
+            ok &= rc == 0 || rc == BLE_HS_ENOENT;
+        }
+        struct ble_gap_conn_desc d; /* NimBLE keeps the bond under the identity, not the private address heard */
+        if (c && c->phase >= SETUP && ble_gap_conn_find(c->handle, &d) == 0) {
+            int rc = ble_store_util_delete_peer(&d.peer_id_addr);
+            ok &= rc == 0 || rc == BLE_HS_ENOENT;
+        }
+        device_reply(r->from, "BluetoothDeviceUnpairingResponse", r->address, "success", ok, ok ? 0 : 0x85);
+        return;
+    }
+    if (r->type == CLEAR_CACHE) { /* nothing to clear: Home Assistant keeps the services (REMOTE_CACHING) */
+        device_reply(r->from, "BluetoothDeviceClearCacheResponse", r->address, "success", true, 0);
+        return;
+    }
     if (r->type == DISCONNECT) {
         if (!c || c->owner != r->from) {
             connection_to(r->from, r->address, false, 0, 0);
@@ -870,8 +973,7 @@ static void device_request(const req_t *r, conn_t *c)
         return;
     }
     if (r->type != CONNECT_WITH_CACHE && r->type != CONNECT_WITHOUT_CACHE) {
-        ESP_LOGW(TAG, "device request %d not supported", r->type);
-        return;
+        return; /* not logged: a client could fill the log */
     }
     if (c) {
         bool mine = c->owner == r->from && c->phase == OPEN;
@@ -920,6 +1022,9 @@ static void forget(db_web_listener_t id)
 
 static void handle(const req_t *r)
 {
+    if (!db_web_listener_alive(r->from)) {
+        return; /* it left after sending: nothing may come to belong to it */
+    }
     conn_t *c = r->address ? by_address(r->address) : NULL;
     int li;
     switch (r->kind) {
@@ -929,8 +1034,35 @@ static void handle(const req_t *r)
         if (li >= 0) {
             s.lis[li].adverts = r->kind == R_SUB;
         }
+        if (li >= 0 && r->kind == R_SUB) {
+            scanner_state(r->from); /* Home Assistant takes it as the sign that the subscription landed */
+        }
         scan_update();
         break;
+    case R_MODE:
+        s.passive = r->type == 0;
+        if (ble_gap_disc_active()) {
+            ble_gap_disc_cancel(); /* starts again with the new mode */
+            scan_update();
+        }
+        for (int i = 0; i < LISTENERS; i++) {
+            if (s.lis[i].id && s.lis[i].adverts) {
+                scanner_state(s.lis[i].id);
+            }
+        }
+        break;
+    case R_PARAMS: {
+        struct ble_gap_upd_params p = {.itvl_min = r->params[0],
+                                       .itvl_max = r->params[1],
+                                       .latency = r->params[2],
+                                       .supervision_timeout = r->params[3]};
+        int rc = c && c->owner == r->from && c->phase == OPEN ? ble_gap_update_params(c->handle, &p)
+                                                                 : BLE_HS_ENOTCONN;
+        begin("BluetoothSetConnectionParamsResponse", r->address);
+        put(",\"error\":%d", rc ? gatt_error(rc) : 0);
+        send_to(r->from);
+        break;
+    }
     case R_SLOTS:
         li = listener(r->from, true);
         if (li >= 0) {
@@ -942,13 +1074,17 @@ static void handle(const req_t *r)
         device_request(r, c);
         break;
     default:
-        if (!c || c->owner != r->from || c->phase < SETUP || (r->kind == R_SERVICES && c->phase != OPEN)) {
+        if (!c || c->owner != r->from || c->phase < SETUP) {
             gatt_fail(r->from, r->address, r->handle, -1); /* not connected */
         } else if (r->kind == R_SERVICES) {
-            if (c->gatt) {
+            if (c->discovering) {
+                c->want_services = true; /* sent when it ends: half a table would stay in Home Assistant's cache */
+            } else if (c->gatt) {
                 send_services(c);
-            } else {
+            } else if (c->phase == OPEN) {
                 discover(c);
+            } else {
+                gatt_fail(r->from, r->address, 0, -1);
             }
         } else if (r->kind == R_NOTIFY) {
             notify_op(r, c);
@@ -981,6 +1117,17 @@ static void on_wake(struct ble_npl_event *ev)
             forget(id);
         }
     }
+    /* and whatever a gone notice did not reach: one for a slot can overwrite another before this runs */
+    for (int i = 0; i < LISTENERS; i++) {
+        if (s.lis[i].id && !db_web_listener_alive(s.lis[i].id)) {
+            forget(s.lis[i].id);
+        }
+    }
+    for (int i = 0; i < DB_BLE_CONNS; i++) {
+        if (s.conn[i].phase != FREE && !db_web_listener_alive(s.conn[i].owner)) {
+            forget(s.conn[i].owner);
+        }
+    }
     req_t *r;
     while (xQueueReceive(s.requests, &r, 0) == pdTRUE) {
         handle(r);
@@ -1003,12 +1150,13 @@ static uint64_t number(const cJSON *msg, const char *key)
 {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(msg, key);
     if (cJSON_IsString(v)) { /* protobuf's JSON writes 64-bit numbers as text */
-        return strtoull(v->valuestring, NULL, 10);
+        return v->valuestring[0] == '-' ? 0 : strtoull(v->valuestring, NULL, 10);
     }
-    return cJSON_IsNumber(v) ? (uint64_t)v->valuedouble : 0;
+    return cJSON_IsNumber(v) && v->valuedouble >= 0 && v->valuedouble < 18446744073709551616.0 ? (uint64_t)v->valuedouble
+                                                                                              : 0;
 }
 
-static void on_message(db_web_listener_t from, const cJSON *msg)
+static bool on_message(db_web_listener_t from, const cJSON *msg)
 {
     static const struct {
         const char *m;
@@ -1025,7 +1173,29 @@ static void on_message(db_web_listener_t from, const cJSON *msg)
         {"BluetoothGATTWriteRequest", R_WRITE, false},
         {"BluetoothGATTWriteDescriptorRequest", R_WRITE, true},
         {"BluetoothGATTNotifyRequest", R_NOTIFY, false},
+        {"BluetoothScannerSetModeRequest", R_MODE, false},
+        {"BluetoothSetConnectionParamsRequest", R_PARAMS, false},
     };
+    /* A flood is dropped here, before it turns into answers. One far beyond what Home Assistant sends closes the
+     * socket: while a client sends faster than the server reads, its receive window (some 25 KB, up to 47 KB
+     * measured) sits in internal RAM. */
+    static struct {
+        db_web_listener_t id;
+        int64_t second;
+        int n;
+    } rate[DB_WEB_LISTENERS];
+    int slot = (int)(from >> 24) - 1;
+    int64_t second = esp_timer_get_time() / 1000000;
+    if (slot >= 0 && slot < DB_WEB_LISTENERS) {
+        if (rate[slot].id != from || rate[slot].second != second) {
+            rate[slot].id = from;
+            rate[slot].second = second;
+            rate[slot].n = 0;
+        }
+        if (++rate[slot].n > RATE) {
+            return rate[slot].n <= 4 * RATE;
+        }
+    }
     const cJSON *m = cJSON_GetObjectItemCaseSensitive(msg, "m");
     int k = -1;
     for (size_t i = 0; cJSON_IsString(m) && i < sizeof(names) / sizeof(names[0]); i++) {
@@ -1034,7 +1204,7 @@ static void on_message(db_web_listener_t from, const cJSON *msg)
         }
     }
     if (k < 0 || !s.requests) {
-        return;
+        return true;
     }
     const cJSON *data = cJSON_GetObjectItemCaseSensitive(msg, "data");
     const unsigned char *b64 = cJSON_IsString(data) ? (const unsigned char *)data->valuestring : NULL;
@@ -1043,17 +1213,25 @@ static void on_message(db_web_listener_t from, const cJSON *msg)
     if (b64 && *b64 && (mbedtls_base64_decode(NULL, 0, &len, b64, strlen((const char *)b64)) !=
                             MBEDTLS_ERR_BASE64_BUFFER_TOO_SMALL ||
                         len > DATA_MAX)) {
-        return;
+        return true;
     }
     req_t *r = heap_caps_calloc(1, sizeof(req_t) + len, MALLOC_CAP_SPIRAM);
     if (!r) {
-        return;
+        return true;
     }
     r->kind = names[k].kind;
     r->descriptor = names[k].descriptor;
     r->from = from;
-    r->address = number(msg, "address");
-    r->type = (int)number(msg, "request_type");
+    r->address = number(msg, "address") & 0xffffffffffffULL; /* 48 bits; 0 names no device */
+    if (!r->address && r->kind >= R_DEVICE && r->kind != R_MODE) {
+        heap_caps_free(r);
+        return true;
+    }
+    r->type = (int)number(msg, r->kind == R_MODE ? "mode" : "request_type");
+    static const char *const params[] = {"min_interval", "max_interval", "latency", "timeout"};
+    for (int i = 0; i < 4; i++) {
+        r->params[i] = (uint16_t)number(msg, params[i]);
+    }
     r->addr_type = (int)number(msg, "address_type");
     r->handle = (uint16_t)number(msg, "handle");
     r->flag = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, r->kind == R_NOTIFY ? "enable" : "response"));
@@ -1061,6 +1239,7 @@ static void on_message(db_web_listener_t from, const cJSON *msg)
         r->len = (uint16_t)len;
     }
     submit(r);
+    return true;
 }
 
 /* Under the web socket's lock: only noted, per listener slot, so it is never lost to a full queue. */
@@ -1126,6 +1305,14 @@ static void start_task(void *arg)
     ble_npl_event_init(&s.net, on_net, NULL);
     ble_npl_callout_init(&s.adv_timer, nimble_port_get_dflt_eventq(), on_adv_timer, NULL);
     ble_npl_callout_init(&s.connect_timer, nimble_port_get_dflt_eventq(), on_connect_watch, NULL);
+    /* pairing as ESPHome does it: no display or keys, so "just works", bonds kept in NVS */
+    ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
+    ble_hs_cfg.sm_bonding = 1;
+    ble_hs_cfg.sm_sc = 1;
+    ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+    ble_store_config_init();
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
     static const db_web_channel_t channel = {.type = "ble", .message = on_message, .gone = on_gone};

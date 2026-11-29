@@ -10,7 +10,7 @@
  * integration hands them to bleak_esphome. Raw adverts go out in batches as {"t":"ble","m":"adv","a":[[address,
  * address type, rssi, base64 data], ...]}. Off unless the config's bluetooth_proxy is on.
  */
-#define DB_BLE_CONNS 3
+#define DB_BLE_CONNS 5
 
 /* Starts the proxy when the config has it on; needs the network started. */
 void db_ble_start(void);

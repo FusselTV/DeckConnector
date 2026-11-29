@@ -51,11 +51,13 @@ The [HomeKit Bridge](https://www.home-assistant.io/integrations/homekit/) shows 
 
 ## Bluetooth proxy
 
-The connector can be a Bluetooth proxy for Home Assistant, as an ESPHome proxy is. Home Assistant then finds Bluetooth devices near the deck, such as sensors, locks and SwitchBot devices, and connects to up to 3 of them at once.
+The connector can be a Bluetooth proxy for Home Assistant, as an ESPHome proxy is. Home Assistant then finds Bluetooth devices near the deck, such as sensors, locks and SwitchBot devices, and connects to up to 5 of them at once. It pairs with devices that need it and keeps the bonds over restarts.
 
 Turn on **Bluetooth proxy** on the connector's device, or in the web UI under **Sources**. The connector restarts. Home Assistant then lists it under **Settings › Devices & services › Bluetooth**.
 
-The Wi-Fi chip needs firmware with Bluetooth. If the web UI says it has none, update the Wi-Fi chip on the **Firmware** page. The proxy does not pair, so a device that needs pairing does not work through it.
+The Wi-Fi chip needs firmware with Bluetooth. If the web UI says it has none, update the Wi-Fi chip on the **Firmware** page.
+
+Home Assistant switches the scan between active and passive as it needs. While the cable carries the traffic, the scan takes most of the Wi-Fi chip's air time, so Wi-Fi is slower meanwhile. Over Wi-Fi alone it scans 30 ms of every 320, as ESPHome proxies do, and catches fewer adverts.
 
 ## Good to know
 

@@ -810,7 +810,7 @@ export const en = {
   'cf.mt_off': 'Turn off Matter?',
   'bt.title': 'Bluetooth proxy',
   'bt.intro':
-    'Home Assistant reaches Bluetooth devices near the deck through the connector. It hears their signals and connects to up to 3 at once.',
+    'Home Assistant reaches Bluetooth devices near the deck through the connector. It hears their signals and connects to up to 5 at once.',
   'bt.on': 'On',
   'bt.running': 'Home Assistant can use it. {n} of {limit} connections in use.',
   'bt.starting': 'Starting…',

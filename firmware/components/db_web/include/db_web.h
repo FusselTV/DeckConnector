@@ -59,13 +59,17 @@ typedef uint32_t db_web_listener_t;
 struct cJSON;
 typedef struct {
     const char *type;
-    void (*message)(db_web_listener_t from, const struct cJSON *msg);
+    bool (*message)(db_web_listener_t from, const struct cJSON *msg); /* false: close that listener */
     void (*gone)(db_web_listener_t who);
 } db_web_channel_t;
 void db_web_channel(const db_web_channel_t *c);
 
-/* Queue `json` for one listener, copied to PSRAM. It waits up to a second for room in the queue, and a listener
- * whose socket is full is closed, so it starts over with the whole state. `if_room` is for data that may be lost
+/* The listener is still there. */
+bool db_web_listener_alive(db_web_listener_t id);
+
+/* Queue `json` for one listener, copied to PSRAM. It waits up to 200 ms for room in the queue, leaving the last
+ * places to presses and events, and a listener whose socket stays full for 50 ms is closed, so it starts over with
+ * the whole state. `if_room` is for data that may be lost
  * (adverts, notifications): sent only while half the queue is free, never waiting, and dropped when the socket is
  * full. False: not queued. */
 bool db_web_send(db_web_listener_t to, const char *json, bool if_room);

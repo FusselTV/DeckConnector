@@ -5,9 +5,11 @@ import json
 from aioesphomeapi.core import (
     APIConnectionError,
     BluetoothConnectionDroppedError,
+    BluetoothConnectionParamsAPIError,
     BluetoothGATTAPIError,
     TimeoutAPIError,
 )
+from aioesphomeapi.model import BluetoothScannerMode, BluetoothScannerState
 import pytest
 
 from custom_components.deckconnector.bluetooth import BluetoothProxy
@@ -28,12 +30,14 @@ class Board:
         self.new.set()
 
     async def asked(self, m: str, **fields) -> dict:
-        """The last message sent, once it is `m` with these fields."""
+        """The last message sent, once it is `m` with these fields. Taken: the next call waits for a new one."""
         async with asyncio.timeout(2):
             while not (self.sent and self.sent[-1]["m"] == m and fields.items() <= self.sent[-1].items()):
                 self.new.clear()
                 await self.new.wait()
-        return self.sent[-1]
+        found = self.sent[-1]
+        self.sent.clear()
+        return found
 
     def answer(self, m: str, **fields):
         self.proxy.handle({"t": "ble", "m": m, **fields})
@@ -163,3 +167,54 @@ async def test_a_lost_socket_fails_what_waits(board):
     board.proxy.stop()
     with pytest.raises(APIConnectionError):
         await read
+
+
+async def test_scanner_state_and_mode(board):
+    states = []
+    board.proxy.subscribe_bluetooth_scanner_state(states.append)
+    assert not board.sent, "only a local handler: the board sends its state after an advert subscription"
+    board.answer("BluetoothScannerStateResponse", state=2, mode=1, configured_mode=1)
+    assert (states[0].state, states[0].mode, states[0].configured_mode) == (
+        BluetoothScannerState.RUNNING,
+        BluetoothScannerMode.ACTIVE,
+        BluetoothScannerMode.ACTIVE,
+    )
+    board.proxy.bluetooth_scanner_set_mode(BluetoothScannerMode.PASSIVE)
+    assert board.sent[-1] == {"t": "ble", "m": "BluetoothScannerSetModeRequest", "mode": 0}
+
+
+async def test_pair_unpair_and_clear_cache(board):
+    await connected(board)
+    pair = asyncio.create_task(board.proxy.bluetooth_device_pair(PEER))
+    await board.asked("BluetoothDeviceRequest", request_type=2)
+    board.answer("BluetoothDevicePairingResponse", address=PEER, paired=True, error=0)
+    assert (await pair).paired
+
+    pair = asyncio.create_task(board.proxy.bluetooth_device_pair(PEER))
+    await board.asked("BluetoothDeviceRequest", request_type=2)
+    board.answer("BluetoothDeviceConnectionResponse", address=PEER, connected=False, mtu=0, error=0x13)
+    with pytest.raises(BluetoothConnectionDroppedError):
+        await pair
+
+    for call, request_type, answer in (
+        (board.proxy.bluetooth_device_unpair, 3, "BluetoothDeviceUnpairingResponse"),
+        (board.proxy.bluetooth_device_clear_cache, 6, "BluetoothDeviceClearCacheResponse"),
+    ):
+        task = asyncio.create_task(call(PEER))
+        await board.asked("BluetoothDeviceRequest", request_type=request_type)
+        board.answer(answer, address=PEER, success=True, error=0)
+        assert (await task).success
+
+
+async def test_connection_params_and_their_error(board):
+    await connected(board)
+    task = asyncio.create_task(board.proxy.bluetooth_device_set_connection_params(PEER, 6, 12, 0, 400))
+    ask = await board.asked("BluetoothSetConnectionParamsRequest")
+    assert (ask["min_interval"], ask["max_interval"], ask["latency"], ask["timeout"]) == (6, 12, 0, 400)
+    board.answer("BluetoothSetConnectionParamsResponse", address=PEER, error=0)
+    await task
+    task = asyncio.create_task(board.proxy.bluetooth_device_set_connection_params(PEER, 6, 12, 0, 400))
+    await board.asked("BluetoothSetConnectionParamsRequest")
+    board.answer("BluetoothSetConnectionParamsResponse", address=PEER, error=0x85)
+    with pytest.raises(BluetoothConnectionParamsAPIError):
+        await task
