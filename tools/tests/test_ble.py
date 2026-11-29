@@ -20,12 +20,14 @@ from dbtools.site import BLE_PEER
 pytestmark = pytest.mark.ble
 
 PEER = 0xDC1ED59639C6  # the peer's C6
-NOWHERE = 0xC0FFEE000001  # random static addresses nobody answers to
+NOWHERE = 0xC0FFEE0000F1  # random static addresses nobody answers to
+# Two chips hold one link between them, so these are for adverts: five open links need five devices.
 SB_TX = [0xCBA20002224D11E6, 0x9FB80002A5D5C51B]
 SB_RX = [0xCBA20003224D11E6, 0x9FB80002A5D5C51B]
 ECHO = [0xA0B40002926D4D61, 0x98DF8C5C62EE53B3]
 BIG = [0xA0B40003926D4D61, 0x98DF8C5C62EE53B3]
 FLOOD = [0xA0B40004926D4D61, 0x98DF8C5C62EE53B3]
+SECRET = [0xA0B40005926D4D61, 0x98DF8C5C62EE53B3]
 CCCD = 0x2902
 
 
@@ -111,14 +113,14 @@ class Listener:
         with contextlib.suppress(TimeoutError):
             await self.until((), secs)
 
-    async def connect(self, address: int = PEER, cache: bool = False, tries: int = 3) -> dict:
+    async def connect(self, address: int = PEER, cache: bool = False, tries: int = 3, address_type: int = 0) -> dict:
         """As Home Assistant does, a connect that failed to be established (0x3e) is tried again."""
         for _ in range(tries):
             await self.send(
                 "BluetoothDeviceRequest",
                 address=address,
                 request_type=4 if cache else 5,
-                address_type=0,
+                address_type=address_type,
                 has_address_type=True,
             )
             answer = await self.until("BluetoothDeviceConnectionResponse", 20, address=address)
@@ -126,8 +128,12 @@ class Listener:
                 break
         return answer
 
-    async def services(self) -> dict:
-        await self.send("BluetoothGATTGetServicesRequest", address=PEER)
+    async def device(self, request_type: int, answer: str, address: int = PEER) -> dict:
+        await self.send("BluetoothDeviceRequest", address=address, request_type=request_type)
+        return await self.until(answer, 30, address=address)
+
+    async def services(self, address: int = PEER) -> dict:
+        await self.send("BluetoothGATTGetServicesRequest", address=address)
         chars = {}
         while (m := await self.until(("BluetoothGATTGetServicesResponse", "BluetoothGATTGetServicesDoneResponse")))[
             "m"
@@ -137,9 +143,9 @@ class Listener:
                     chars[tuple(ch["uuid"]) if "uuid" in ch else ch["short_uuid"]] = ch
         return chars
 
-    async def gatt(self, m: str, handle: int, answer: str, **fields) -> dict:
-        await self.send(m, address=PEER, handle=handle, **fields)
-        return await self.until((answer, "BluetoothGATTErrorResponse"), address=PEER, handle=handle)
+    async def gatt(self, m: str, handle: int, answer: str, address: int = PEER, **fields) -> dict:
+        await self.send(m, address=address, handle=handle, **fields)
+        return await self.until((answer, "BluetoothGATTErrorResponse"), address=address, handle=handle)
 
     async def disconnect(self, address: int = PEER) -> dict:
         await self.send("BluetoothDeviceRequest", address=address, request_type=1)
@@ -214,8 +220,8 @@ async def test_gatt_round_trip(peer):
         assert await a.until("BluetoothConnectionsFreeResponse") == {
             "t": "ble",
             "m": "BluetoothConnectionsFreeResponse",
-            "free": 3,
-            "limit": 3,
+            "free": 5,
+            "limit": 5,
             "allocated": [],
         }
         c = await a.connect()
@@ -251,14 +257,11 @@ async def test_gatt_round_trip(peer):
         assert base64.b64decode(read["data"]) == b"z"
         assert not [m for m in a.kept if m["m"] == "BluetoothGATTWriteResponse"], "no answer to a write without one"
 
-        flood = chars[tuple(FLOOD)]
         peer.send("rogue")  # a notification on a handle nobody turned on is not passed on
         peer.wait("rogue")
         await a.listen(1)
         assert all(m.get("handle") == echo["handle"] for m in a.kept if m["m"] == "BluetoothGATTNotifyDataResponse")
-        bad = await a.gatt(
-            "BluetoothGATTWriteRequest", flood["handle"] + 100, "BluetoothGATTWriteResponse", response=True
-        )
+        bad = await a.gatt("BluetoothGATTWriteRequest", 0xFFFF, "BluetoothGATTWriteResponse", response=True)
         assert bad["m"] == "BluetoothGATTErrorResponse" and bad["error"] == 0x01, "the ATT error: invalid handle"
 
         gone = await a.disconnect()
@@ -273,9 +276,9 @@ async def test_each_listener_sees_its_own_connections_and_a_closed_one_lets_go(p
             await x.until("BluetoothConnectionsFreeResponse")
         assert (await a.connect())["connected"]
         peer.wait("connect")
-        assert (await a.until("BluetoothConnectionsFreeResponse", free=2))["allocated"] == [PEER]
-        other = await b.until("BluetoothConnectionsFreeResponse", free=2)
-        assert (other["limit"], other["allocated"]) == (2, []), "b sees the slot taken, not by whom"
+        assert (await a.until("BluetoothConnectionsFreeResponse", free=4))["allocated"] == [PEER]
+        other = await b.until("BluetoothConnectionsFreeResponse", free=4)
+        assert (other["limit"], other["allocated"]) == (4, []), "b sees the slot taken, not by whom"
         refused = await b.gatt("BluetoothGATTReadRequest", 1, "BluetoothGATTReadResponse")
         assert refused["m"] == "BluetoothGATTErrorResponse" and refused["error"] == -1, "not b's connection"
         taken = await b.connect()
@@ -283,26 +286,26 @@ async def test_each_listener_sees_its_own_connections_and_a_closed_one_lets_go(p
     peer.wait("disconnect", 30)  # the board drops a's connection once a's socket is gone
     async with listener() as c:
         await c.send("SubscribeBluetoothConnectionsFreeRequest")
-        assert (await c.until("BluetoothConnectionsFreeResponse"))["free"] == 3
+        assert (await c.until("BluetoothConnectionsFreeResponse"))["free"] == 5
 
 
-async def test_the_fourth_connection_is_refused_and_a_queued_one_can_be_withdrawn(peer):
+async def test_the_sixth_connection_is_refused_and_a_queued_one_can_be_withdrawn(peer):
     async with listener() as a:
         await a.send("SubscribeBluetoothConnectionsFreeRequest")
         await a.until("BluetoothConnectionsFreeResponse")
-        for n in range(3):
+        for n in range(5):
             await a.send(
                 "BluetoothDeviceRequest", address=NOWHERE + n, request_type=5, address_type=1, has_address_type=True
             )
         await a.until("BluetoothConnectionsFreeResponse", free=0)
         refused = await a.connect(PEER)
         assert not refused["connected"] and refused["error"] == 0x09, "connection limit exceeded"
-        withdrawn = await a.disconnect(NOWHERE + 2)  # still queued behind the first
+        withdrawn = await a.disconnect(NOWHERE + 4)  # still queued behind the first
         assert withdrawn["error"] == 0
-        for n in range(2):
+        for n in range(4):
             answer = await a.until("BluetoothDeviceConnectionResponse", 30, address=NOWHERE + n)
             assert not answer["connected"], "nobody answers there: the connect times out"
-        assert (await a.until("BluetoothConnectionsFreeResponse", free=3))["allocated"] == []
+        assert (await a.until("BluetoothConnectionsFreeResponse", free=5))["allocated"] == []
 
 
 async def test_a_peer_that_drops_the_link_is_reported(peer):
@@ -381,5 +384,99 @@ def test_a_notification_flood_while_scanning(peer):
     after = status()
     dropped = after["bluetooth_proxy"]["dropped"] - before["bluetooth_proxy"]["dropped"]
     assert got + dropped >= sent and got >= sent * 0.8, f"{got} of {sent} notifications, {dropped} dropped"
+    assert after["memory"]["heap_free"] > before["memory"]["heap_free"] - 2048, (before["memory"], after["memory"])
+    assert after["memory"]["heap_min_free"] > 20000, after["memory"]
+
+
+async def test_scanner_state_and_mode():
+    async with listener() as a:
+        await a.send("SubscribeBluetoothLEAdvertisementsRequest", flags=1)
+        state = await a.until("BluetoothScannerStateResponse")
+        assert (state["state"], state["mode"], state["configured_mode"]) == (2, 1, 1), "running, active"
+        await a.send("BluetoothScannerSetModeRequest", mode=0)
+        assert (await a.until("BluetoothScannerStateResponse"))["mode"] == 0
+        await a.listen(1)
+        a.adverts.clear()
+        await a.listen(8)
+        kinds = {base64.b64decode(x[3])[:2] for x in a.adverts if x[0] == PEER}
+        assert b"\x02\x01" in kinds and b"\x06\x16" not in kinds, "passive: adverts, but no scan responses"
+        await a.send("BluetoothScannerSetModeRequest", mode=1)
+        assert (await a.until("BluetoothScannerStateResponse"))["mode"] == 1
+
+
+async def test_pairing_opens_an_encrypted_characteristic_and_the_bond_holds(peer):
+    peer.send("unbond")
+    peer.wait("unbond")
+    async with listener() as a:
+        await a.device(3, "BluetoothDeviceUnpairingResponse")  # start without a bond on the proxy's side too
+        assert (await a.connect())["connected"]
+        secret = (await a.services())[tuple(SECRET)]
+        assert (await a.device(2, "BluetoothDevicePairingResponse"))["paired"]
+        peer.wait("encrypted 0")
+        read = await a.gatt("BluetoothGATTReadRequest", secret["handle"], "BluetoothGATTReadResponse")
+        assert base64.b64decode(read["data"]) == b"secret"
+        await a.disconnect()
+        assert (await a.connect(cache=True))["connected"]
+        read = await a.gatt("BluetoothGATTReadRequest", secret["handle"], "BluetoothGATTReadResponse")
+        assert base64.b64decode(read["data"]) == b"secret", "the bond encrypts the new link"
+        assert (await a.device(3, "BluetoothDeviceUnpairingResponse"))["success"]
+        assert (await a.device(6, "BluetoothDeviceClearCacheResponse"))["success"]
+        await a.send(
+            "BluetoothSetConnectionParamsRequest",
+            address=PEER,
+            min_interval=12,
+            max_interval=24,
+            latency=0,
+            timeout=400,
+        )
+        assert (await a.until("BluetoothSetConnectionParamsResponse", address=PEER))["error"] == 0
+        await a.disconnect()
+    peer.send("unbond")
+
+
+async def test_a_service_with_100_characteristics():
+    """Its discovery answer is over 8 KB, one message."""
+    async with listener() as a:
+        assert (await a.connect())["connected"]
+        chars = await a.services()
+        many = [c for c in chars if isinstance(c, tuple) and 0xA0B40040 <= c[0] >> 32 < 0xA0B40040 + 100]
+        assert len(many) == 100, len(many)
+        await a.disconnect()
+
+
+async def test_a_peer_that_drops_every_link_during_discovery(peer):
+    peer.send("dropsoon 1")
+    peer.wait("dropsoon")
+    async with listener() as a:
+        await a.send("SubscribeBluetoothConnectionsFreeRequest")
+        await a.until("BluetoothConnectionsFreeResponse")
+        for _ in range(10):
+            c = await a.connect(tries=1)
+            if c["connected"]:  # the link was up long enough for the answer
+                await a.until("BluetoothDeviceConnectionResponse", connected=False)
+        peer.send("dropsoon 0")
+        await a.send("SubscribeBluetoothConnectionsFreeRequest")
+        assert (await a.until("BluetoothConnectionsFreeResponse", free=5))["allocated"] == []
+        assert (await a.connect())["connected"], "and afterwards a normal link"
+        await a.disconnect()
+
+
+def test_an_advert_storm_while_a_host_draws(peer):
+    """All five sets every 20 ms for 30 s: the proxy keeps up or drops, and the heap holds."""
+
+    async def storm() -> int:
+        async with listener() as a:
+            await a.send("SubscribeBluetoothLEAdvertisementsRequest", flags=1)
+            peer.send("storm 1")
+            await a.listen(30)
+            peer.send("storm 0")
+            return len(a.adverts)
+
+    before = status()
+    got = asyncio.run(storm())
+    time.sleep(3)
+    after = status()
+    assert after["uptime_s"] > before["uptime_s"], "no restart"
+    assert got > 1000, got
     assert after["memory"]["heap_free"] > before["memory"]["heap_free"] - 2048, (before["memory"], after["memory"])
     assert after["memory"]["heap_min_free"] > 20000, after["memory"]
