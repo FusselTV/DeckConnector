@@ -4,9 +4,12 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "db_json.h"
 #include "db_ptable.h"
+#include "eh_common_caps.h"
+#include "eh_host_mcu_transport_init_event.h"
 #include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
 #include "esp_flash.h"
@@ -965,6 +968,54 @@ esp_err_t db_ota_boot_read(bool bootloader, size_t offset, void *buf, size_t len
 const char *db_ota_refusal(void)
 {
     return s.refusal;
+}
+
+#define C6_HOSTED "3.0.10" /* firmware/c6's esp_hosted, with the Bluetooth controller */
+#ifndef DB_RELEASE_URL /* a test build points it at a server on the bench */
+#define DB_RELEASE_URL "https://github.com/FusselTV/DeckConnector/releases/download"
+#endif
+
+static void c6_follow(void *arg)
+{
+    uint8_t caps = 0; /* the chip tells what it can once its link is up */
+    for (int i = 0; i < 300 && !caps; i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        caps = eh_host_mcu_transport_get_capabilities();
+    }
+    const char *have = db_ota_c6_version();
+    if (caps && have && strcmp(have, C6_HOSTED) == 0 && caps & ESP_BT_SDIO_SUPPORT) {
+        vTaskDelete(NULL);
+    }
+    for (int i = 0; i < 600 && time(NULL) < 1700000000; i++) { /* SNTP: the internet is reachable */
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    const char *v = esp_app_get_description()->version;
+    char seen[32] = "";
+    size_t n = sizeof(seen);
+    uint8_t tries = 0;
+    nvs_handle_t h;
+    if (nvs_open("ota", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_get_str(h, "c6_for", seen, &n);
+        nvs_get_u8(h, "c6_tries", &tries);
+        tries = strcmp(seen, v) == 0 ? tries + 1 : 1;
+        nvs_set_str(h, "c6_for", v);
+        nvs_set_u8(h, "c6_tries", tries);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (tries <= 2 && !s.busy) { /* never a loop: an install that does not help stops after the second */
+        char url[200];
+        snprintf(url, sizeof(url), DB_RELEASE_URL "/%s/deckconnector-c6-%s.dbfw", v, v);
+        ESP_LOGI(TAG, "Wi-Fi chip %s (capabilities 0x%02x), wants %s with Bluetooth: %s", have ? have : "?", caps,
+                 C6_HOSTED, url);
+        db_ota_start_url(url);
+    }
+    vTaskDelete(NULL);
+}
+
+void db_ota_c6_follow(void)
+{
+    xTaskCreate(c6_follow, "c6_follow", 3072, NULL, 2, NULL);
 }
 
 bool db_ota_restarts(void)
