@@ -524,14 +524,16 @@ esp_err_t db_ota_end(void)
         db_ota_abort(err == DB_OTA_ERR_HALF_WRITTEN ? "written incompletely" : esp_err_to_name(err));
         return err;
     }
-    bool restart = s.target == TARGET_C6 || (s.target == TARGET_P4 && s.boot);
+    bool c6 = s.target == TARGET_C6;
+    bool restart = c6 || (s.target == TARGET_P4 && s.boot);
     s.restarts = restart;
     db_log_event(TAG, restart ? DB_EV_UPDATE_RESTART : DB_EV_UPDATE_INSTALLED, target_name());
     report("done", 100, NULL);
     finish();
-    /* After a C6 update the host restarts too, so both sides start their link again. */
+    /* After a C6 update the host restarts too, so both sides start their link again. Before the C6 does: it
+     * resets 500 ms after activate, and a write to it after that makes esp_hosted abort() the host (a crash). */
     if (restart) {
-        db_ota_restart(1500);
+        db_ota_restart(c6 ? 200 : 1500);
     }
     return ESP_OK;
 }
