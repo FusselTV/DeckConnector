@@ -11,7 +11,9 @@ from aioesphomeapi.core import (
 )
 from aioesphomeapi.model import BluetoothScannerMode, BluetoothScannerState
 import pytest
+from test_setup import setup
 
+from conftest import PLUS, status
 from custom_components.deckconnector.bluetooth import BluetoothProxy
 
 PEER = 0xDC1ED59639C6
@@ -218,3 +220,29 @@ async def test_connection_params_and_their_error(board):
     board.answer("BluetoothSetConnectionParamsResponse", address=PEER, error=0x85)
     with pytest.raises(BluetoothConnectionParamsAPIError):
         await task
+
+
+async def test_a_reload_for_new_firmware_leaves_no_proxy_behind(hass, entry, aioclient_mock, socket, monkeypatch):
+    """The reload unloads at once, before the message that set it off has been handled to its end."""
+    live = []
+
+    class Proxy:
+        def __init__(self, *args):
+            self.address = args[2]
+
+        def start(self, device_id):
+            live.append(self)
+
+        def stop(self):
+            live.remove(self)
+
+    monkeypatch.setattr("custom_components.deckconnector.bluetooth.BluetoothProxy", Proxy)
+    hass.config.components.add("bluetooth")
+    await setup(hass, entry, aioclient_mock, socket, PLUS)
+    on = {"bluetooth_proxy": {"state": "on", "address": "14:c1:9f:02:11:5e"}}
+    await socket.queue.put({"t": "state", **status(PLUS), **on})
+    await hass.async_block_till_done()
+    assert len(live) == 1
+    await socket.queue.put({"t": "state", **status(PLUS), **on, "firmware": "v9.9.9"})
+    await hass.async_block_till_done()
+    assert live == []

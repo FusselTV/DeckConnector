@@ -132,6 +132,12 @@ class DeckCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._ble_address = ""
 
     @callback
+    def close(self) -> None:
+        """On unload. A reload runs at once from a state message, which then still reaches _ble_update."""
+        self._outbox = None
+        self.stop_ble()
+
+    @callback
     def stop_ble(self) -> None:
         if self.ble:
             self.ble.stop()
