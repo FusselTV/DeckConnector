@@ -8,7 +8,7 @@ The connector takes signed `.dbfw` files. Each file holds one part, and the conn
 | Part | After the update |
 |---|---|
 | Firmware | Goes into the next slot, the connector restarts into it |
-| Wi-Fi chip | Both chips restart. The firmware brings its own: after an update or a flash, the connector fetches the Wi-Fi chip's firmware from the same release |
+| Wi-Fi chip | Both chips restart. After a firmware update or a flash, the connector fetches this part from the same release when the chip needs it |
 | Web page | Served at once |
 | Bootloader, partition table | Written in place, no restart |
 

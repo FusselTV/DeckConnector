@@ -814,8 +814,7 @@ export const en = {
   'bt.on': 'On',
   'bt.running': 'Home Assistant can use it. {n} of {limit} connections in use.',
   'bt.starting': 'Starting…',
-  'bt.no_bt':
-    'The Wi-Fi chip has firmware without Bluetooth. The connector installs the right one once it is online. Without internet, update the Wi-Fi chip on the Firmware page.',
+  'bt.no_bt': 'The Wi-Fi chip has firmware without Bluetooth. Update the Wi-Fi chip on the Firmware page.',
   'bt.wlan_only':
     'The connector runs on Wi-Fi alone, so the Bluetooth scan gets less air time and hears fewer devices. A network cable fixes that.',
   'bt.failed': 'The Bluetooth proxy did not start. The log says why.',
