@@ -9,6 +9,7 @@ import { Help, Switch } from '../components/controls'
 export function BluetoothCard() {
   const { t, act, ask } = useUi()
   const b = useStore((s) => s.status.bluetooth_proxy)
+  const net = useStore((s) => s.status.network)
   if (!b) return null
   const on = b.state !== 'off'
   const toggle = async (next: boolean) => {
@@ -29,6 +30,11 @@ export function BluetoothCard() {
       {b.state === 'on' && (
         <p className="small muted" id="bluetooth-state">
           {t('bt.running', { n: b.connections, limit: b.limit })}
+        </p>
+      )}
+      {b.state === 'on' && net?.wlan?.ip && (!net.lan?.ip || net.lan.dead) && (
+        <p className="small muted" id="bluetooth-wlan-only">
+          {t('bt.wlan_only')}
         </p>
       )}
       {b.state === 'starting' && <p className="small muted">{t('bt.starting')}</p>}

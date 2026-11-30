@@ -833,7 +833,10 @@ export const de: Dict = {
   'bt.on': 'An',
   'bt.running': 'Home Assistant kann ihn nutzen. {n} von {limit} Verbindungen belegt.',
   'bt.starting': 'Startet…',
-  'bt.no_bt': 'Der WLAN-Chip hat Firmware ohne Bluetooth. Aktualisiere sie auf der Seite Firmware.',
+  'bt.no_bt':
+    'Der WLAN-Chip hat Firmware ohne Bluetooth. Der Connector installiert die passende, sobald er online ist. Ohne Internet aktualisiere den WLAN-Chip auf der Seite Firmware.',
+  'bt.wlan_only':
+    'Der Connector läuft nur über WLAN, deshalb bekommt der Bluetooth-Scan weniger Funkzeit und hört weniger Geräte. Ein Netzwerkkabel behebt das.',
   'bt.failed': 'Der Bluetooth-Proxy ist nicht gestartet. Das Log sagt, warum.',
   'cf.bt_on': 'Bluetooth-Proxy einschalten?',
   'cf.bt_off': 'Bluetooth-Proxy ausschalten?',
