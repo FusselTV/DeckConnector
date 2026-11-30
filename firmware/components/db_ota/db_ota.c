@@ -533,8 +533,8 @@ esp_err_t db_ota_end(void)
     db_log_event(TAG, restart ? DB_EV_UPDATE_RESTART : DB_EV_UPDATE_INSTALLED, target_name());
     report("done", 100, NULL);
     finish();
-    /* After a C6 update the host restarts too, so both sides start their link again. Before the C6 does: it
-     * resets 500 ms after activate, and a write to it after that makes esp_hosted abort() the host (a crash). */
+    /* After a C6 update the host restarts too, so both sides start their link again. Before the C6 resets,
+     * 500 ms after activate: a write to it after that makes esp_hosted abort() the host (a crash). */
     if (restart) {
         db_ota_restart(c6 ? 200 : 1500);
     }
@@ -588,6 +588,7 @@ static void url_task(void *arg)
                  url); /* its state stays as it is */
     } else if (begun != ESP_OK) {
         ESP_LOGE(TAG, "download of %s failed: %s", url, why);
+        db_log_event(TAG, DB_EV_UPDATE_ABORTED, why);
         if (s.progress) {
             s.progress("unknown", "error", -1, why);
         }
@@ -970,13 +971,36 @@ const char *db_ota_refusal(void)
     return s.refusal;
 }
 
-#define C6_HOSTED "3.0.10" /* firmware/c6's esp_hosted, with the Bluetooth controller */
-#ifndef DB_RELEASE_URL /* a test build points it at a server on the bench */
+#define C6_HOSTED "3.0.10" /* must match firmware/c6/main/idf_component.yml */
+#ifdef DB_RELEASE_URL      /* -D in a bench build, which serves any version */
+#define RELEASES_ONLY 0
+#else
 #define DB_RELEASE_URL "https://github.com/FusselTV/DeckConnector/releases/download"
+#define RELEASES_ONLY  1
 #endif
+
+/* Counts this attempt. False after two for this version, or when NVS cannot count: never endless installs. */
+static bool c6_try(const char *v)
+{
+    char seen[32] = "";
+    size_t n = sizeof(seen);
+    uint8_t tries = 0;
+    nvs_handle_t h;
+    if (nvs_open("ota", NVS_READWRITE, &h) != ESP_OK) {
+        return false;
+    }
+    nvs_get_str(h, "c6_for", seen, &n);
+    nvs_get_u8(h, "c6_tries", &tries);
+    tries = strcmp(seen, v) == 0 ? tries + 1 : 1;
+    bool ok = tries <= 2 && nvs_set_str(h, "c6_for", v) == ESP_OK &&
+              nvs_set_u8(h, "c6_tries", tries) == ESP_OK && nvs_commit(h) == ESP_OK;
+    nvs_close(h);
+    return ok;
+}
 
 static void c6_follow(void *arg)
 {
+    const char *v = esp_app_get_description()->version;
     uint8_t caps = 0; /* the chip tells what it can once its link is up */
     for (int i = 0; i < 300 && !caps; i++) {
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -986,28 +1010,25 @@ static void c6_follow(void *arg)
     if (caps && have && strcmp(have, C6_HOSTED) == 0 && caps & ESP_BT_SDIO_SUPPORT) {
         vTaskDelete(NULL);
     }
-    for (int i = 0; i < 600 && time(NULL) < 1700000000; i++) { /* SNTP: the internet is reachable */
+    ESP_LOGW(TAG, "Wi-Fi chip %s (capabilities 0x%02x) lacks %s with Bluetooth", have ? have : "?", caps,
+             C6_HOSTED);
+    if (RELEASES_ONLY && (strstr(v, "-g") || strstr(v, "-dirty"))) { /* a dev build has no release */
+        vTaskDelete(NULL);
+    }
+    /* The C6 install restarts the P4: before confirm_task confirmed it, the bootloader would go back. */
+    esp_ota_img_states_t state;
+    while (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+           state == ESP_OTA_IMG_PENDING_VERIFY) {
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
-    const char *v = esp_app_get_description()->version;
-    char seen[32] = "";
-    size_t n = sizeof(seen);
-    uint8_t tries = 0;
-    nvs_handle_t h;
-    if (nvs_open("ota", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_get_str(h, "c6_for", seen, &n);
-        nvs_get_u8(h, "c6_tries", &tries);
-        tries = strcmp(seen, v) == 0 ? tries + 1 : 1;
-        nvs_set_str(h, "c6_for", v);
-        nvs_set_u8(h, "c6_tries", tries);
-        nvs_commit(h);
-        nvs_close(h);
+    /* a set clock (SNTP) means the internet is there */
+    for (int i = 0; i < 600 && time(NULL) < 1700000000; i++) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
-    if (tries <= 2 && !s.busy) { /* never a loop: an install that does not help stops after the second */
+    if (time(NULL) >= 1700000000 && !s.busy && c6_try(v)) {
         char url[200];
         snprintf(url, sizeof(url), DB_RELEASE_URL "/%s/deckconnector-c6-%s.dbfw", v, v);
-        ESP_LOGI(TAG, "Wi-Fi chip %s (capabilities 0x%02x), wants %s with Bluetooth: %s", have ? have : "?", caps,
-                 C6_HOSTED, url);
+        ESP_LOGI(TAG, "fetching %s", url);
         db_ota_start_url(url);
     }
     vTaskDelete(NULL);

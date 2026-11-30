@@ -29,9 +29,8 @@ esp_err_t db_ota_end(void);
 #define DB_OTA_ERR_HALF_WRITTEN 0x15ff /* in the OTA error range, unused by IDF */
 /* Whether the update db_ota_end() just finished restarts the bridge (bootloader and table updates do not). */
 bool db_ota_restarts(void);
-/* The Wi-Fi chip runs the firmware of firmware/c6 that this firmware's release carries, so a P4 update or a new
- * board brings its C6 along: once the clock is set (so the internet is there), a C6 with another esp_hosted
- * version or without Bluetooth gets deckconnector-c6-<version>.dbfw. Twice per firmware version at most. */
+/* At boot, installs this release's deckconnector-c6 .dbfw when the C6 lacks esp_hosted 3.0.10 with Bluetooth:
+ * releases only, once SNTP set the clock, twice per firmware version at most. */
 void db_ota_c6_follow(void);
 /* Why the last bootloader or table was refused, NULL when it was not. */
 const char *db_ota_refusal(void);
