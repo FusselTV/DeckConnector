@@ -777,6 +777,8 @@ static int on_conn(struct ble_gap_event *e, void *arg)
             c->mtu = e->mtu.value;
         }
         break;
+    default:
+        break;
     }
     return 0;
 }
@@ -1151,7 +1153,7 @@ static void on_wake(struct ble_npl_event *ev)
         }
     }
     req_t *r;
-    while (xQueueReceive(s.requests, &r, 0) == pdTRUE) {
+    while (xQueueReceive(s.requests, (void *)&r, 0) == pdTRUE) {
         handle(r);
         heap_caps_free(r);
     }
@@ -1160,7 +1162,7 @@ static void on_wake(struct ble_npl_event *ev)
 /* From the web server's task: queued for the host task, which owns all the state. */
 static void submit(req_t *r)
 {
-    if (xQueueSend(s.requests, &r, 0) != pdTRUE) {
+    if (xQueueSend(s.requests, (const void *)&r, 0) != pdTRUE) {
         ESP_LOGW(TAG, "request queue full");
         heap_caps_free(r);
         return;
