@@ -110,7 +110,7 @@ typedef enum {
 
 typedef struct {
     httpd_handle_t server;
-    int fd; /* -1: every listener of this server */
+    int fd;               /* -1: every listener of this server */
     db_web_listener_t id; /* 0: any listener on fd; else only this one, not a newer client that got its fd */
     bool soft;            /* dropped when the listener's socket is full, instead of closing the socket */
     audience_t to;
@@ -162,16 +162,17 @@ static void send_job(job_t *job)
         to[n++].id = listener_id(i);
     }
     xSemaphoreGive(e.lock);
-    /* Sent without the lock: only this server's task writes to or closes its sockets, so none of them goes away
-     * meanwhile, and a slow listener must not hold up the poll task, the other server or the Bluetooth host. */
+    /* Sent without the lock: only this server's task writes to or closes its sockets, so none of them goes
+     * away meanwhile, and a slow listener must not hold up the poll task, the other server or the Bluetooth
+     * host. */
     for (int k = 0; k < n; k++) {
         if (job->soft && !writable(to[k].fd, 0)) {
             continue;
         }
-        /* Bluetooth traffic can fill a socket for a moment, so a listener gets a little time to take some before
-         * it counts as gone, and is dropped right away so it costs that once. Not more: meanwhile this server
-         * reads no socket, and a client flooding it fills the receive window in internal RAM (500 ms let one
-         * take 33 KB). */
+        /* Bluetooth traffic can fill a socket for a moment, so a listener gets a little time to take some
+         * before it counts as gone, and is dropped right away so it costs that once. Not more: meanwhile this
+         * server reads no socket, and a client flooding it fills the receive window in internal RAM (500 ms
+         * let one take 33 KB). */
         if (!send_to(job->server, to[k].fd, job->json, job->id ? 50 : 20)) {
             xSemaphoreTake(e.lock, portMAX_DELAY);
             if (e.fds[to[k].slot] == to[k].fd && listener_id(to[k].slot) == to[k].id) {
@@ -220,8 +221,8 @@ static struct outbox *outbox(httpd_handle_t server)
     return NULL;
 }
 
-static bool post(struct outbox *o, int fd, db_web_listener_t id, const char *json, audience_t to, uint32_t caps,
-                 TickType_t wait, bool soft)
+static bool post(struct outbox *o, int fd, db_web_listener_t id, const char *json, audience_t to,
+                 uint32_t caps, TickType_t wait, bool soft)
 {
     size_t len = strlen(json) + 1;
     job_t *job = o ? heap_caps_malloc(sizeof(*job) + len, caps) : NULL;
@@ -265,8 +266,8 @@ bool db_web_send(db_web_listener_t to, const char *json, bool if_room)
     }
     /* A reply waits a little for room, as the client would wait for it until its timeout, but leaves the last
      * places to the deck's presses and events. */
-    for (TickType_t t0 = xTaskGetTickCount();
-         !if_room && uxQueueSpacesAvailable(o->jobs) <= OUTBOX_KEEP && xTaskGetTickCount() - t0 < pdMS_TO_TICKS(200);) {
+    for (TickType_t t0 = xTaskGetTickCount(); !if_room && uxQueueSpacesAvailable(o->jobs) <= OUTBOX_KEEP &&
+                                              xTaskGetTickCount() - t0 < pdMS_TO_TICKS(200);) {
         vTaskDelay(pdMS_TO_TICKS(5));
     }
     if (!if_room && uxQueueSpacesAvailable(o->jobs) <= OUTBOX_KEEP) {
@@ -571,7 +572,7 @@ static bool same_origin(httpd_req_t *req)
     return o && strcmp(o + 3, host) == 0;
 }
 
-/* NTP-style: t2 when the message arrived, t3 just before the reply goes out, both on the board's esp_timer. */
+/* NTP-style: t2 when the message arrived, t3 just before the reply goes out, both on esp_timer. */
 static void clock_reply(httpd_handle_t server, int fd, double t1, int64_t t2)
 {
     char out[128];

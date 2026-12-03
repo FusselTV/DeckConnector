@@ -7,8 +7,9 @@
 /*
  * Bluetooth proxy for Home Assistant: the C6 scans and holds up to DB_BLE_CONNS GATT connections, and /api/ws
  * carries it as ESPHome's Bluetooth proxy messages ({"t":"ble","m":"<ESPHome message name>", fields}), so the
- * integration hands them to bleak_esphome. Raw adverts go out in batches as {"t":"ble","m":"adv","a":[[address,
- * address type, rssi, base64 data], ...]}. Off unless the config's bluetooth_proxy is on.
+ * integration hands them to bleak_esphome. Raw adverts go out in batches as
+ * {"t":"ble","m":"adv","a":[[address, address type, rssi, base64 data], ...]}. Off unless the config's
+ * bluetooth_proxy is on.
  */
 #define DB_BLE_CONNS 5
 

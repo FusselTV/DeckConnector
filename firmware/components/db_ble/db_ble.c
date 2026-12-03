@@ -24,12 +24,12 @@
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 
-#define LISTENERS  4    /* Home Assistants at once */
-#define ADV_BATCH  16   /* ESPHome's batch: 16 reports or 100 ms, whichever comes first */
+#define LISTENERS  4  /* Home Assistants at once */
+#define ADV_BATCH  16 /* ESPHome's batch: 16 reports or 100 ms, whichever comes first */
 #define ADV_MS     100
-#define ADV_MAX    2048 /* a full batch takes about 1.5 KB */
-#define NOTIFY_MAX 16   /* handles with notifications on, per connection */
-#define DATA_MAX   512  /* the longest attribute value ATT allows */
+#define ADV_MAX    2048  /* a full batch takes about 1.5 KB */
+#define NOTIFY_MAX 16    /* handles with notifications on, per connection */
+#define DATA_MAX   512   /* the longest attribute value ATT allows */
 #define MSG_MAX    32768 /* one service with CHR_MAX characteristics, 128-bit UUIDs and descriptors */
 #define REQUESTS   16
 #define RATE       50 /* requests a second one listener may send; Home Assistant sends a few */
@@ -72,7 +72,7 @@ typedef struct {
     bool cancelled; /* given up while connecting: a link that comes up anyway is ended at once */
     bool pairing;   /* a pair request waits for the encryption change */
     bool discovering, want_services; /* a services request that came during the discovery waits for its end */
-    db_web_listener_t owner; /* the Home Assistant that asked for it; only it gets its messages */
+    db_web_listener_t owner;         /* the Home Assistant that asked for it; only it gets its messages */
     ble_addr_t addr;
     uint64_t address; /* as ESPHome writes it: the 48 bits, most significant first */
     bool cache;       /* Home Assistant has the services cached: no discovery on connect */
@@ -81,13 +81,24 @@ typedef struct {
     gatt_t *gatt;
 } conn_t;
 
-typedef enum { R_SUB, R_UNSUB, R_SLOTS, R_DEVICE, R_SERVICES, R_READ, R_WRITE, R_NOTIFY, R_MODE, R_PARAMS } kind_t;
+typedef enum {
+    R_SUB,
+    R_UNSUB,
+    R_SLOTS,
+    R_DEVICE,
+    R_SERVICES,
+    R_READ,
+    R_WRITE,
+    R_NOTIFY,
+    R_MODE,
+    R_PARAMS
+} kind_t;
 
 typedef struct {
     kind_t kind;
     db_web_listener_t from;
     uint64_t address;
-    int type;  /* BluetoothDeviceRequest: request_type; BluetoothScannerSetModeRequest: mode */
+    int type; /* BluetoothDeviceRequest: request_type; BluetoothScannerSetModeRequest: mode */
     int addr_type;
     bool flag; /* write: with response; notify: on */
     bool descriptor;
@@ -122,7 +133,7 @@ static struct {
     struct ble_npl_callout connect_timer;
     struct ble_npl_event net;
     bool scan_lan; /* the running scan's duty cycle is the one for LAN */
-    bool passive;  /* Home Assistant asked for passive scanning; active by default, as ESPHome configures it */
+    bool passive; /* Home Assistant asked for passive scanning; active by default, as ESPHome configures it */
     int64_t connect_us;
     int connect_idle; /* seconds NimBLE no longer initiated without an event */
     char *adv;
@@ -183,8 +194,8 @@ static void put_data(const uint8_t *p, size_t len)
 {
     size_t n = 0;
     put(",\"data\":\"");
-    if (!s.out_over && mbedtls_base64_encode((unsigned char *)s.out + s.out_len, MSG_MAX - s.out_len, &n, p,
-                                             len) != 0) {
+    if (!s.out_over &&
+        mbedtls_base64_encode((unsigned char *)s.out + s.out_len, MSG_MAX - s.out_len, &n, p, len) != 0) {
         s.out_over = true; /* n is then the length it needed */
     } else {
         s.out_len += n;
@@ -254,7 +265,8 @@ static void connection_to(db_web_listener_t to, uint64_t address, bool connected
     send_to(to);
 }
 
-static void device_reply(db_web_listener_t to, const char *m, uint64_t address, const char *key, bool ok, int error)
+static void device_reply(db_web_listener_t to, const char *m, uint64_t address, const char *key, bool ok,
+                         int error)
 {
     begin(m, address);
     put(",\"%s\":%s,\"error\":%d", key, ok ? "true" : "false", error);
@@ -266,7 +278,8 @@ static void scanner_state(db_web_listener_t to)
 {
     s.out_len = 0;
     s.out_over = false;
-    put("{\"t\":\"ble\",\"m\":\"BluetoothScannerStateResponse\",\"state\":2,\"mode\":%d,\"configured_mode\":1",
+    put("{\"t\":\"ble\",\"m\":\"BluetoothScannerStateResponse\",\"state\":2,\"mode\":%d,\"configured_mode\":"
+        "1",
         s.passive ? 0 : 1);
     send_to(to);
 }
@@ -320,8 +333,8 @@ static void send_slots(int li)
     }
     s.out_len = 0;
     s.out_over = false;
-    put("{\"t\":\"ble\",\"m\":\"BluetoothConnectionsFreeResponse\",\"free\":%d,\"limit\":%d,\"allocated\":[", free,
-        free + own);
+    put("{\"t\":\"ble\",\"m\":\"BluetoothConnectionsFreeResponse\",\"free\":%d,\"limit\":%d,\"allocated\":[",
+        free, free + own);
     const char *comma = "";
     for (int i = 0; i < DB_BLE_CONNS; i++) {
         if (s.conn[i].phase != FREE && s.conn[i].owner == s.lis[li].id) {
@@ -414,10 +427,12 @@ static void scan_update(void)
     }
     want &= anyone;
     if (want && !ble_gap_disc_active()) {
-        /* The C6 has one radio. With the traffic on WLAN it scans 30 ms of every 320, as ESPHome does over Wi-Fi;
-         * that caught 2 to 6 of a peer's 150 adverts in 15 s. With LAN carrying it, WLAN only stands by. */
+        /* The C6 has one radio. With the traffic on WLAN it scans 30 ms of every 320, as ESPHome does over
+         * Wi-Fi; that caught 2 to 6 of a peer's 150 adverts in 15 s. With LAN carrying it, WLAN only stands
+         * by. */
         s.scan_lan = lan_carries();
-        struct ble_gap_disc_params p = {.itvl = s.scan_lan ? 0x30 : 0x200, .window = 0x30, .passive = s.passive};
+        struct ble_gap_disc_params p = {
+            .itvl = s.scan_lan ? 0x30 : 0x200, .window = 0x30, .passive = s.passive};
         int rc = ble_gap_disc(s.own_type, BLE_HS_FOREVER, &p, on_scan, NULL);
         if (rc) {
             ESP_LOGW(TAG, "scan: %d", rc);
@@ -441,8 +456,8 @@ static int on_scan(struct ble_gap_event *e, void *arg)
     return 0;
 }
 
-/* All services in one message, not one each: a burst of them filled the socket, and a wait for room holds up the web
- * server. MSG_MAX fits the most discovery keeps. */
+/* All services in one message, not one each: a burst of them filled the socket, and a wait for room holds up
+ * the web server. MSG_MAX fits the most discovery keeps. */
 static void send_services(conn_t *c)
 {
     gatt_t *g = c->gatt;
@@ -481,7 +496,8 @@ static void send_services(conn_t *c)
         gatt_fail(c->owner, c->address, 0, 0x85);
         return;
     }
-    if (!db_web_send(c->owner, s.out, false)) { /* a "done" alone would be cached as a device without services */
+    if (!db_web_send(c->owner, s.out,
+                     false)) { /* a "done" alone would be cached as a device without services */
         gatt_fail(c->owner, c->address, 0, 0x85);
         return;
     }
@@ -529,8 +545,8 @@ static void disc_done(conn_t *c, int rc)
     c->want_services = false;
 }
 
-static int on_dsc(uint16_t h, const struct ble_gatt_error *err, uint16_t chr_val, const struct ble_gatt_dsc *dsc,
-                  void *arg);
+static int on_dsc(uint16_t h, const struct ble_gatt_error *err, uint16_t chr_val,
+                  const struct ble_gatt_dsc *dsc, void *arg);
 
 static void next_dscs(conn_t *c)
 {
@@ -550,8 +566,8 @@ static void next_dscs(conn_t *c)
     disc_done(c, 0);
 }
 
-static int on_dsc(uint16_t h, const struct ble_gatt_error *err, uint16_t chr_val, const struct ble_gatt_dsc *dsc,
-                  void *arg)
+static int on_dsc(uint16_t h, const struct ble_gatt_error *err, uint16_t chr_val,
+                  const struct ble_gatt_dsc *dsc, void *arg)
 {
     conn_t *c = by_handle(h);
     if (!c || !c->gatt) {
@@ -765,11 +781,11 @@ static int on_conn(struct ble_gap_event *e, void *arg)
     return 0;
 }
 
-/* IDF 6.1's NimBLE sends the connect event only once the link layer has read the peer's features and version. In
- * about one of four quick reconnects to the bench peer one of those reads never ended: no event came, not even for
- * the link's end, and the slot stayed taken for good. So while a connect runs this checks every second: once
- * NimBLE no longer initiates and still no event came, a link that is up is ended and the connect fails. A connect
- * that outlives NimBLE's own timeout makes the host and the controller start over. */
+/* IDF 6.1's NimBLE sends the connect event only once the link layer has read the peer's features and version.
+ * In about one of four quick reconnects to the bench peer one of those reads never ended: no event came, not
+ * even for the link's end, and the slot stayed taken for good. So while a connect runs this checks every
+ * second: once NimBLE no longer initiates and still no event came, a link that is up is ended and the connect
+ * fails. A connect that outlives NimBLE's own timeout makes the host and the controller start over. */
 static void on_connect_watch(struct ble_npl_event *ev)
 {
     conn_t *c = s.connecting;
@@ -785,7 +801,10 @@ static void on_connect_watch(struct ble_npl_event *ev)
     }
     struct ble_gap_conn_desc d;
     bool link = ble_gap_conn_find_by_addr(&c->addr, &d) == 0;
-    ESP_LOGW(TAG, "a connect got no event%s", link ? ", ending its link" : late ? ", resetting the host" : "");
+    ESP_LOGW(TAG, "a connect got no event%s",
+             link   ? ", ending its link"
+             : late ? ", resetting the host"
+                    : "");
     s.stuck++;
     if (link) {
         ble_gap_terminate(d.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
@@ -929,8 +948,8 @@ static void device_request(const req_t *r, conn_t *c)
         if (rc == 0) {
             c->pairing = true; /* the encryption change answers */
         } else {
-            device_reply(r->from, "BluetoothDevicePairingResponse", r->address, "paired", rc == BLE_HS_EALREADY,
-                         rc == BLE_HS_EALREADY ? 0 : gatt_error(rc));
+            device_reply(r->from, "BluetoothDevicePairingResponse", r->address, "paired",
+                         rc == BLE_HS_EALREADY, rc == BLE_HS_EALREADY ? 0 : gatt_error(rc));
         }
         return;
     }
@@ -945,7 +964,8 @@ static void device_request(const req_t *r, conn_t *c)
             int rc = ble_store_util_delete_peer(&a);
             ok &= rc == 0 || rc == BLE_HS_ENOENT;
         }
-        struct ble_gap_conn_desc d; /* NimBLE keeps the bond under the identity, not the private address heard */
+        struct ble_gap_conn_desc
+            d; /* NimBLE keeps the bond under the identity, not the private address heard */
         if (c && c->phase >= SETUP && ble_gap_conn_find(c->handle, &d) == 0) {
             int rc = ble_store_util_delete_peer(&d.peer_id_addr);
             ok &= rc == 0 || rc == BLE_HS_ENOENT;
@@ -977,7 +997,8 @@ static void device_request(const req_t *r, conn_t *c)
     }
     if (c) {
         bool mine = c->owner == r->from && c->phase == OPEN;
-        connection_to(r->from, r->address, mine, mine ? c->mtu : 0, mine ? 0 : 0x0c); /* 0x0c: not allowed now */
+        connection_to(r->from, r->address, mine, mine ? c->mtu : 0,
+                      mine ? 0 : 0x0c); /* 0x0c: not allowed now */
         return;
     }
     for (int i = 0; i < DB_BLE_CONNS && !c; i++) {
@@ -1057,7 +1078,7 @@ static void handle(const req_t *r)
                                        .latency = r->params[2],
                                        .supervision_timeout = r->params[3]};
         int rc = c && c->owner == r->from && c->phase == OPEN ? ble_gap_update_params(c->handle, &p)
-                                                                 : BLE_HS_ENOTCONN;
+                                                              : BLE_HS_ENOTCONN;
         begin("BluetoothSetConnectionParamsResponse", r->address);
         put(",\"error\":%d", rc ? gatt_error(rc) : 0);
         send_to(r->from);
@@ -1078,7 +1099,8 @@ static void handle(const req_t *r)
             gatt_fail(r->from, r->address, r->handle, -1); /* not connected */
         } else if (r->kind == R_SERVICES) {
             if (c->discovering) {
-                c->want_services = true; /* sent when it ends: half a table would stay in Home Assistant's cache */
+                c->want_services =
+                    true; /* sent when it ends: half a table would stay in Home Assistant's cache */
             } else if (c->gatt) {
                 send_services(c);
             } else if (c->phase == OPEN) {
@@ -1152,8 +1174,9 @@ static uint64_t number(const cJSON *msg, const char *key)
     if (cJSON_IsString(v)) { /* protobuf's JSON writes 64-bit numbers as text */
         return v->valuestring[0] == '-' ? 0 : strtoull(v->valuestring, NULL, 10);
     }
-    return cJSON_IsNumber(v) && v->valuedouble >= 0 && v->valuedouble < 18446744073709551616.0 ? (uint64_t)v->valuedouble
-                                                                                              : 0;
+    return cJSON_IsNumber(v) && v->valuedouble >= 0 && v->valuedouble < 18446744073709551616.0
+               ? (uint64_t)v->valuedouble
+               : 0;
 }
 
 static bool on_message(db_web_listener_t from, const cJSON *msg)
@@ -1176,9 +1199,9 @@ static bool on_message(db_web_listener_t from, const cJSON *msg)
         {"BluetoothScannerSetModeRequest", R_MODE, false},
         {"BluetoothSetConnectionParamsRequest", R_PARAMS, false},
     };
-    /* A flood is dropped here, before it turns into answers. One far beyond what Home Assistant sends closes the
-     * socket: while a client sends faster than the server reads, its receive window (some 25 KB, up to 47 KB
-     * measured) sits in internal RAM. */
+    /* A flood is dropped here, before it turns into answers. One far beyond what Home Assistant sends closes
+     * the socket: while a client sends faster than the server reads, its receive window (some 25 KB, up to 47
+     * KB measured) sits in internal RAM. */
     static struct {
         db_web_listener_t id;
         int64_t second;
@@ -1210,9 +1233,10 @@ static bool on_message(db_web_listener_t from, const cJSON *msg)
     const unsigned char *b64 = cJSON_IsString(data) ? (const unsigned char *)data->valuestring : NULL;
     size_t len = 0;
     /* with no room it only tells the length it needs */
-    if (b64 && *b64 && (mbedtls_base64_decode(NULL, 0, &len, b64, strlen((const char *)b64)) !=
-                            MBEDTLS_ERR_BASE64_BUFFER_TOO_SMALL ||
-                        len > DATA_MAX)) {
+    if (b64 && *b64 &&
+        (mbedtls_base64_decode(NULL, 0, &len, b64, strlen((const char *)b64)) !=
+             MBEDTLS_ERR_BASE64_BUFFER_TOO_SMALL ||
+         len > DATA_MAX)) {
         return true;
     }
     req_t *r = heap_caps_calloc(1, sizeof(req_t) + len, MALLOC_CAP_SPIRAM);
@@ -1234,7 +1258,8 @@ static bool on_message(db_web_listener_t from, const cJSON *msg)
     }
     r->addr_type = (int)number(msg, "address_type");
     r->handle = (uint16_t)number(msg, "handle");
-    r->flag = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, r->kind == R_NOTIFY ? "enable" : "response"));
+    r->flag =
+        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, r->kind == R_NOTIFY ? "enable" : "response"));
     if (len && mbedtls_base64_decode(r->data, len, &len, b64, strlen((const char *)b64)) == 0) {
         r->len = (uint16_t)len;
     }
@@ -1257,7 +1282,8 @@ static void on_sync(void)
     ble_hs_id_infer_auto(0, &s.own_type);
     uint8_t a[6];
     ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, a, NULL);
-    snprintf(s.address, sizeof(s.address), "%02x:%02x:%02x:%02x:%02x:%02x", a[5], a[4], a[3], a[2], a[1], a[0]);
+    snprintf(s.address, sizeof(s.address), "%02x:%02x:%02x:%02x:%02x:%02x", a[5], a[4], a[3], a[2], a[1],
+             a[0]);
     s.state = ST_ON;
     ESP_LOGI(TAG, "proxy on, %s", s.address);
     connect_next(); /* also what was queued before a host reset */

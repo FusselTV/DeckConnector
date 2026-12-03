@@ -4,6 +4,7 @@
 #include <time.h>
 
 #include "db_audio.h"
+#include "db_ble.h"
 #include "db_board.h"
 #include "db_config.h"
 #include "db_deck.h"
@@ -11,7 +12,6 @@
 #include "db_json.h"
 #include "db_link.h"
 #include "db_log.h"
-#include "db_ble.h"
 #include "db_matter.h"
 #include "db_net.h"
 #include "db_ota.h"
